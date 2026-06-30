@@ -5712,6 +5712,25 @@ fn assemble_boolean(
     mut faults: Vec<BoolFault>,
     opts: BooleanOptions,
 ) -> Result<BoolResult, BoolFault> {
+    // TRIMMED-SSI filter: the SSI is computed surface-vs-surface (untrimmed),
+    // so a tool surface can intersect a host SURFACE along a curve that lies
+    // OUTSIDE the host FACE's trimmed region -- inside an inner ring, or
+    // beyond the outer loop. A real face-face adjacency requires the seam to
+    // lie in BOTH faces' trimmed regions, so a seam entirely outside either
+    // is spurious: imprinting it punches a phantom membrane / splits a wall.
+    // The flange case (disc+hub union, then a central bore whose radius is
+    // smaller than the hub): the bore circle on the fused z=interface plane
+    // lies in that annulus's hole, so it must not imprint there. (Planar
+    // carriers only; a curved host keeps the AABB/full-lateral behavior.)
+    let seams: Vec<SeamCurve> = seams
+        .iter()
+        .filter(|s| {
+            !((!s.on_boundary_a && seam_outside_planar_region(a, s.face_a, s))
+                || (!s.on_boundary_b && seam_outside_planar_region(b, s.face_b, s)))
+        })
+        .cloned()
+        .collect();
+    let seams = &seams[..];
     let (ia, ib) = {
         let _prof = crate::profile::Scope::new(&crate::profile::IMPRINT_NS);
         (
@@ -7927,6 +7946,35 @@ fn subdivide_seam_ring(
     set_edge_line(body, rest);
     out.push(rest);
     out
+}
+
+/// Is `s` a CLOSED seam lying entirely OUTSIDE `face`'s trimmed region --
+/// floating strictly inside an inner ring, or beyond the outer loop -- and
+/// touching no loop boundary? Such a seam is a spurious untrimmed-SSI
+/// artifact: the tool surface meets the face's CARRIER plane along a loop
+/// that the face does not actually own, so imprinting it punches a phantom
+/// membrane / splits an adjacent wall. The flange case: a central bore
+/// whose radius is smaller than the hub leaves a bore CIRCLE on the fused
+/// interface plane, sitting in that plane's annular hole.
+///
+/// Restricted to CLOSED seams that miss every boundary on purpose: an OPEN
+/// chain that ENTERS and EXITS a hole through its boundary (the dossier-73c
+/// seam-crosses-hole cut, an asymmetric step across the carrier) is a real
+/// face boundary and must survive. Planar carriers only; a curved carrier
+/// keeps the AABB/full-lateral behavior (returns false).
+fn seam_outside_planar_region(body: &Body, face: FaceKey, s: &SeamCurve) -> bool {
+    if !s.closed {
+        return false;
+    }
+    if !matches!(body.face_surface3(face), Some(Surface3::Plane(_))) {
+        return false;
+    }
+    // Every sample must be OUTSIDE the trimmed region (in a hole / beyond the
+    // outer loop). A closed conic's endpoints coincide, so the interior
+    // samples characterize the whole loop.
+    const TS: [f64; 9] = [0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0];
+    TS.iter()
+        .all(|&t| !body.planar_face_contains(face, curve_point(&s.curve, t)))
 }
 
 fn imprint_operand(
