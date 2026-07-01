@@ -1421,11 +1421,13 @@ impl Body {
                 break;
             }
         }
-        // Only the STUB case (one NURBS wrap + one CIRCLE rim). A two-NURBS
-        // BARREL (both rims wraps) mis-pairs under this azimuth merge and
-        // under-encloses; it falls back to the even-odd grid until the
-        // parametric barrel path lands.
-        if rims.len() != 2 || !has_nurbs || !has_circle {
+        // Exactly two encircling rims: the STUB (one NURBS wrap + one CIRCLE
+        // rim) OR the two-NURBS BARREL (both rims SSI wraps, e.g. a tool tube
+        // bored through a cylinder -- the entry+exit ovals). Both mesh as an
+        // azimuth-merge strip between the two rims' shared fin samples; `prep`
+        // below rejects any rim that does not actually encircle.
+        let _ = has_circle;
+        if rims.len() != 2 || !has_nurbs {
             return None;
         }
         let az = |p: &Vec3| -> f64 {

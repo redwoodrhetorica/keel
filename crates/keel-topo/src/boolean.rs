@@ -3206,6 +3206,84 @@ pub(crate) fn merge_and_glue_imported(
         }
     }
 
+    // Unify the seam vertices of coincident CLOSED seam loops across
+    // operands (curved-curved intersection weld). The SAME SSI oval
+    // imprinted on two faces becomes two radial-1 self-loop edges
+    // (bounds.0 == bounds.1) whose single seam vertices sit at DIFFERENT
+    // points -- each operand's imprint path (the encircling wrap-band vs
+    // the localized closed-curve) picks its own wrap/start point on the
+    // shared conic. The bounds-matched glue below then never pairs them,
+    // leaving the intersection lens as two disconnected shells (each an
+    // OPEN half whose per-component mesh volume collapses, false-declining
+    // a geometrically correct result). Relocate one loop's seam vertex
+    // onto the other's so both read (v, v); the glue then welds them into
+    // one radial-2 shared edge. A CLOSED loop's seam vertex is only a
+    // topological cut point (the pcurve carries the full face-space loop),
+    // so moving it along the shared 3D curve is geometry-preserving. If a
+    // weld is nonetheless inconsistent the mass==mesh gate declines it --
+    // never a WRONG.
+    {
+        let closed: Vec<EdgeKey> = dst
+            .edges
+            .iter()
+            .filter(|(_, e)| {
+                e.radial.len() == 1
+                    && e.bounds.0 == e.bounds.1
+                    && matches!(
+                        e.curve.and_then(|(ck, _)| dst.curves.get(ck)),
+                        Some(keel_geom::curve::Curve3::Nurbs(_))
+                    )
+            })
+            .map(|(k, _)| k)
+            .collect();
+        for i in 0..closed.len() {
+            for j in (i + 1)..closed.len() {
+                let (ea, eb) = (closed[i], closed[j]);
+                let still_closed = |dst: &Body, e: EdgeKey| {
+                    dst.edges
+                        .get(e)
+                        .is_some_and(|x| x.radial.len() == 1 && x.bounds.0 == x.bounds.1)
+                };
+                if !still_closed(dst, ea) || !still_closed(dst, eb) {
+                    continue;
+                }
+                let (va, vb) = match (
+                    dst.edges.get(ea).map(|e| e.bounds.0),
+                    dst.edges.get(eb).map(|e| e.bounds.0),
+                ) {
+                    (Some(a), Some(b)) if a != b => (a, b),
+                    _ => continue,
+                };
+                if !closed_loops_coincident(dst, ea, eb, vtol) {
+                    continue;
+                }
+                // Relocate vb onto va's point and repoint every edge bound
+                // vb -> va, then retire vb (mirrors the vertex-merge above).
+                let eks: Vec<EdgeKey> = dst.edges.iter().map(|(k, _)| k).collect();
+                for ek in eks {
+                    if let Some(e) = dst.edges.get_mut(ek) {
+                        if e.bounds.0 == vb {
+                            e.bounds.0 = va;
+                        }
+                        if e.bounds.1 == vb {
+                            e.bounds.1 = va;
+                        }
+                    }
+                }
+                let vbfin = dst.vertices.get(vb).and_then(|v| v.fin);
+                if let Some(v) = dst.vertices.get_mut(va)
+                    && v.fin.is_none()
+                {
+                    v.fin = vbfin;
+                }
+                if let Some(id) = dst.vertices.get(vb).map(|v| v.id) {
+                    dst.unregister(rec, id);
+                }
+                dst.vertices.remove(vb);
+            }
+        }
+    }
+
     // Glue coincident seam edges: a DANGLING (radial-1) edge whose
     // bounds coincide (post-merge) with another edge's joins that
     // edge's radial cycle. The manifold seam glues pairs of dangling
@@ -3348,6 +3426,54 @@ fn imported_edge_midpoint(dst: &Body, ek: crate::entity::EdgeKey) -> Option<keel
 /// operand already carries, so a T-junction's `A->C` edge subdivides to match
 /// the facing `A->B + B->C`. Restricted to edges with no conic carrier (the
 /// conic case is handled by `conic_arc_split_rel`); a line carrier or none.
+/// Do two CLOSED seam-loop edges trace the same 3D curve? Each is sampled
+/// over its parameter domain; the loops coincide when every sample of one
+/// lies within `vtol` of the other's polyline (a symmetric Hausdorff test).
+/// Used to weld the duplicate SSI oval of a curved-curved intersection
+/// whose two operand copies carry mismatched seam vertices.
+fn closed_loops_coincident(
+    dst: &Body,
+    ea: crate::entity::EdgeKey,
+    eb: crate::entity::EdgeKey,
+    vtol: f64,
+) -> bool {
+    let samples = |ek: crate::entity::EdgeKey| -> Option<Vec<keel_math::vec::Vec3>> {
+        let e = dst.edges.get(ek)?;
+        let (ck, _) = e.curve?;
+        let c = dst.curves.get(ck)?;
+        let n = 48usize;
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let s = i as f64 / n as f64;
+            out.push(match c {
+                keel_geom::curve::Curve3::Nurbs(nc) => {
+                    let (a, b) = nc.domain();
+                    nc.point(a + s * (b - a))
+                }
+                other => other.point(core::f64::consts::TAU * s),
+            });
+        }
+        Some(out)
+    };
+    let (Some(sa), Some(sb)) = (samples(ea), samples(eb)) else {
+        return false;
+    };
+    // Coincident-curve tolerance: a seam weld can carry more numeric drift
+    // than a point merge (two independent SSI fits of one conic), so allow a
+    // looser band than vtol while still well below the feature size.
+    let band = (vtol * 50.0).max(1e-6);
+    let max_min = |from: &[keel_math::vec::Vec3], to: &[keel_math::vec::Vec3]| -> f64 {
+        from.iter()
+            .map(|p| {
+                to.iter()
+                    .map(|q| (*p - *q).norm())
+                    .fold(f64::INFINITY, f64::min)
+            })
+            .fold(0.0_f64, f64::max)
+    };
+    max_min(&sa, &sb).max(max_min(&sb, &sa)) <= band
+}
+
 fn straight_edge_contains_interior(
     dst: &Body,
     ek: crate::entity::EdgeKey,
