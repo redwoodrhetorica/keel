@@ -1009,6 +1009,18 @@ impl Body {
             };
             return self.fan_window_disc(face, anchor, &proj, &rad);
         }
+        // Seam-spanning BAND (a cyl/cyl barrel or wrap stub): strip-zipper the
+        // two encircling rims' shared fin_curve_samples so a shared SSI oval
+        // meshes to identical points on the mating window face (watertight,
+        // dossier 69). Gated dormant (KEEL_BAND_FLOW) pending the paired window
+        // hole-zipper + a 2-seed soak; the even-odd grid stays the default so
+        // production is byte-unchanged.
+        if nurbs_trimmed
+            && std::env::var("KEEL_BAND_FLOW").is_ok()
+            && let Some(tris) = self.tessellate_lateral_band(face, cyl, sense)
+        {
+            return tris;
+        }
         // Oblique boundary planes (ellipse arcs / tilted circle arcs:
         // a mitre seam or a partial-span stop) clamp each ruling, as in
         // tessellate_cone.
@@ -1355,6 +1367,135 @@ impl Body {
             }
         }
         any_nurbs
+    }
+
+    /// Watertight strip mesh for a seam-spanning cylinder BAND: one loop whose
+    /// two non-seam rims each ENCIRCLE the axis (at least one a degree>=2 NURBS
+    /// wrap, e.g. a cyl/cyl Steinmetz oval). Meshed as a two-pointer azimuth
+    /// strip between the two rims' CANONICAL `fin_curve_samples`, so a shared
+    /// SSI oval is emitted as the EXACT same 3D points on the partner face
+    /// (window hole on the mating cylinder) -- watertight by construction
+    /// (dossier 69 Q1.1 step 5), unlike the even-odd grid's per-face staircase.
+    /// Returns None if `face` is not this structure. The rim samples are the
+    /// shared load-bearing data; the strip diagonals are face-private.
+    fn tessellate_lateral_band(
+        &self,
+        face: FaceKey,
+        cyl: &keel_geom::surface::Cylinder3,
+        sense: bool,
+    ) -> Option<Vec<[Vec3; 3]>> {
+        use core::f64::consts::TAU;
+        let loops = self.faces.get(face).map(|f| f.loops.clone())?;
+        if loops.len() != 1 {
+            return None;
+        }
+        let (o, ex, ey, ez) = (cyl.frame.origin, cyl.frame.x, cyl.frame.y, cyl.frame.z);
+        let entry = self.loops.get(loops[0]).and_then(|l| l.fin)?;
+        // Collect the non-seam rim polylines (in loop-fin order).
+        let mut rims: Vec<Vec<Vec3>> = Vec::new();
+        let mut has_nurbs = false;
+        let mut cur = entry;
+        loop {
+            let fin = self.fins.get(cur)?;
+            match self
+                .edges
+                .get(fin.edge)
+                .and_then(|x| x.curve)
+                .and_then(|(ck, _)| self.curves.get(ck))
+            {
+                Some(keel_geom::curve::Curve3::Line(_)) | None => {} // seam slit
+                Some(keel_geom::curve::Curve3::Nurbs(n)) if n.degree() >= 2 => {
+                    has_nurbs = true;
+                    rims.push(self.fin_curve_samples(cur, 96)?);
+                }
+                Some(keel_geom::curve::Curve3::Circle(_)) => {
+                    rims.push(self.fin_curve_samples(cur, 96)?);
+                }
+                _ => return None,
+            }
+            cur = fin.next;
+            if cur == entry {
+                break;
+            }
+        }
+        if rims.len() != 2 || !has_nurbs {
+            return None;
+        }
+        let az = |p: &Vec3| -> f64 {
+            let w = *p - o;
+            w.dot(ey).atan2(w.dot(ex)).rem_euclid(TAU)
+        };
+        // Each rim -> (azimuth, point) sorted ascending in [0, tau), closing
+        // duplicate dropped. A full-revolution rim must span most of [0, tau).
+        let prep = |mut r: Vec<Vec3>| -> Option<Vec<(f64, Vec3)>> {
+            if r.len() >= 2 && (r[0] - r[r.len() - 1]).norm() < 1e-9 {
+                r.pop();
+            }
+            if r.len() < 3 {
+                return None;
+            }
+            let mut v: Vec<(f64, Vec3)> = r.iter().map(|p| (az(p), *p)).collect();
+            v.sort_by(|a, b| a.0.total_cmp(&b.0));
+            // Reject a non-encircling rim (a localized arc, not a wrap): its
+            // azimuth span must cover nearly the whole circle.
+            let span = v.windows(2).map(|w| w[1].0 - w[0].0).fold(0.0_f64, f64::max);
+            let wrap_gap = TAU - v.last()?.0 + v.first()?.0;
+            if span.max(wrap_gap) > TAU * 0.5 {
+                return None; // biggest gap > half turn => not a full wrap
+            }
+            Some(v)
+        };
+        let ra = prep(rims.remove(0))?;
+        let rb = prep(rims.remove(0))?;
+        let (na, nb) = (ra.len(), rb.len());
+        // Rotate rb so its first vertex is azimuthally nearest ra[0] (align the
+        // two strip fronts), then walk both by loop-position and advance the
+        // rim whose next vertex is azimuthally behind.
+        let a0 = ra[0].0;
+        let bstart = (0..nb)
+            .min_by(|&i, &j| {
+                let di = (rb[i].0 - a0).rem_euclid(TAU).min((a0 - rb[i].0).rem_euclid(TAU));
+                let dj = (rb[j].0 - a0).rem_euclid(TAU).min((a0 - rb[j].0).rem_euclid(TAU));
+                di.total_cmp(&dj)
+            })
+            .unwrap_or(0);
+        let b0 = rb[bstart].0;
+        let pos = |theta: f64, start: f64| (theta - start).rem_euclid(TAU);
+        let sgn = if sense { 1.0 } else { -1.0 };
+        let orient_out = |t: [Vec3; 3]| -> [Vec3; 3] {
+            let c = (t[0] + t[1] + t[2]) * (1.0 / 3.0);
+            let w = c - o;
+            let outward = (w - ez * w.dot(ez)) * sgn;
+            let n = (t[1] - t[0]).cross(t[2] - t[0]);
+            if n.dot(outward) >= 0.0 { t } else { [t[0], t[2], t[1]] }
+        };
+        // rb indexed from its aligned start; ra from 0. Both loop-positions are
+        // measured from their own (azimuthally coincident) start, so comparable.
+        let ai = |i: usize| ra[i % na];
+        let bi = |i: usize| rb[(bstart + i) % nb];
+        let mut tris = Vec::with_capacity(na + nb);
+        let (mut ia, mut ib) = (0usize, 0usize);
+        while ia < na || ib < nb {
+            let a_cur = ai(ia);
+            let b_cur = bi(ib);
+            let a_next = pos(ai(ia + 1).0, a0);
+            let b_next = pos(bi(ib + 1).0, b0);
+            let advance_a = if ia >= na {
+                false
+            } else if ib >= nb {
+                true
+            } else {
+                a_next <= b_next
+            };
+            if advance_a {
+                tris.push(orient_out([a_cur.1, ai(ia + 1).1, b_cur.1]));
+                ia += 1;
+            } else {
+                tris.push(orient_out([b_cur.1, a_cur.1, bi(ib + 1).1]));
+                ib += 1;
+            }
+        }
+        Some(tris)
     }
 
     /// If `face` is a spherical WINDOW-DISC cap (a single NURBS-seam trim loop
