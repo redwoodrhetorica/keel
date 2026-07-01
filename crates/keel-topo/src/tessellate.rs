@@ -1009,14 +1009,15 @@ impl Body {
             };
             return self.fan_window_disc(face, anchor, &proj, &rad);
         }
-        // Seam-spanning BAND (a cyl/cyl barrel or wrap stub): strip-zipper the
-        // two encircling rims' shared fin_curve_samples so a shared SSI oval
-        // meshes to identical points on the mating window face (watertight,
-        // dossier 69). Gated dormant (KEEL_BAND_FLOW) pending the paired window
-        // hole-zipper + a 2-seed soak; the even-odd grid stays the default so
-        // production is byte-unchanged.
+        // Seam-spanning STUB band (a cyl/cyl wrap stub: one NURBS wrap + one
+        // CIRCLE rim): strip-zipper the two rims' shared fin_curve_samples so
+        // the shared SSI oval meshes to identical points on the mating face
+        // (watertight, dossier 69), instead of the even-odd grid's per-face
+        // staircase. `tessellate_lateral_band` returns None for anything else
+        // (the two-NURBS barrel and the multi-loop window), which keeps the
+        // grid -- so this only ever REPLACES a staircased stub with an exact
+        // one.
         if nurbs_trimmed
-            && std::env::var("KEEL_BAND_FLOW").is_ok()
             && let Some(tris) = self.tessellate_lateral_band(face, cyl, sense)
         {
             return tris;
@@ -1394,6 +1395,7 @@ impl Body {
         // Collect the non-seam rim polylines (in loop-fin order).
         let mut rims: Vec<Vec<Vec3>> = Vec::new();
         let mut has_nurbs = false;
+        let mut has_circle = false;
         let mut cur = entry;
         loop {
             let fin = self.fins.get(cur)?;
@@ -1409,6 +1411,7 @@ impl Body {
                     rims.push(self.fin_curve_samples(cur, 96)?);
                 }
                 Some(keel_geom::curve::Curve3::Circle(_)) => {
+                    has_circle = true;
                     rims.push(self.fin_curve_samples(cur, 96)?);
                 }
                 _ => return None,
@@ -1418,7 +1421,11 @@ impl Body {
                 break;
             }
         }
-        if rims.len() != 2 || !has_nurbs {
+        // Only the STUB case (one NURBS wrap + one CIRCLE rim). A two-NURBS
+        // BARREL (both rims wraps) mis-pairs under this azimuth merge and
+        // under-encloses; it falls back to the even-odd grid until the
+        // parametric barrel path lands.
+        if rims.len() != 2 || !has_nurbs || !has_circle {
             return None;
         }
         let az = |p: &Vec3| -> f64 {
