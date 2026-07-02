@@ -1424,9 +1424,13 @@ impl Body {
         // correct integral after the area-sign normalization below
         // (flipping every loop plus the global sign is the identity):
         // greedily flip RING loops that co-wind with the net until the
-        // net vanishes. Spheres keep their pole logic untouched; a net
-        // that will not normalize declines exactly as before.
-        if !is_sphere {
+        // net vanishes. Extended to SPHERES (Add 329): a pole-less sphere
+        // BAND between two same-winding NURBS wrap rims (the off-axis
+        // cyl/sphere WRAP) reads net +-2 exactly like a cylinder band and
+        // normalizes the same way; the pole-anchor logic downstream only
+        // fires for |winding| == 1, which these >=2-guarded flips never
+        // manufacture from a +-1 state, so caps keep their anchors.
+        {
             let mut net = (net_du / tau).round() as i64;
             let mut flip = vec![false; loop_du.len()];
             for li in 1..loop_du.len() {
@@ -1455,8 +1459,9 @@ impl Body {
         // (no ring loop to flip), so the net stays +-2 tau and a cylinder
         // declines. Flip individual co-winding full-revolution fins until the
         // net vanishes; the area-sign normalization below absorbs the global
-        // sign, so any net-zeroing choice integrates correctly.
-        if !is_sphere {
+        // sign, so any net-zeroing choice integrates correctly. Extended to
+        // spheres with the same |net| >= 2 guard (see the loop pass above).
+        {
             let mut net = (net_du / tau).round() as i64;
             // ONLY the genuine multi-wrap band (|net| >= 2: a cylinder/cone
             // barrel bounded by two same-winding full-revolution wraps). A net
