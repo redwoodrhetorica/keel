@@ -1655,6 +1655,7 @@ impl Body {
         // loop kind: the disc uses the circle as its OUTER loop
         // (interior to the left), the rest face as an INNER ring
         // (interior to the other side).
+        let mut rule_apex: Option<keel_math::vec::Vec3> = None;
         for lp in self.faces.get(face).map(|f| f.loops.clone())? {
             let Some(entry) = self.loops.get(lp).and_then(|l| l.fin) else {
                 continue;
@@ -1692,7 +1693,106 @@ impl Body {
                     && let Some((_center_c, ax)) = closed_curve_center_axis(cv)
                     && let Some((m, t)) = closed_curve_point_tangent(cv, 0.25)
                 {
-                    // Side WITNESS first: a boundary vertex OFF this rim
+                    // SLIT-ENDPOINT witness first (the SOUND form): a slit
+                    // edge (both fins on THIS face) lives in the face's
+                    // INTERIOR by construction, so an endpoint vertex of a
+                    // slit that is off the rim circle (a pole stub) is
+                    // interior-adjacent -- its side of the RIM PLANE is the
+                    // face's side. Used only when EVERY such endpoint
+                    // agrees: the ring imprint's rest keeps the FULL
+                    // meridian slit, whose two pole endpoints straddle the
+                    // rim plane (conflict -> fall through, preserving the
+                    // M6a behavior). This is what an arbitrary off-circle
+                    // boundary vertex CANNOT provide (a seam3 spur remnant
+                    // at the far equator is off-circle but side-noise; the
+                    // general scan below keeps its centre-relative filter
+                    // that rejects those by construction).
+                    if let keel_geom::curve::Curve3::Circle(cir) = cv {
+                        // Slit endpoint VALENCE over this face's slit
+                        // subgraph: only a valence-1 endpoint is a true stub
+                        // END (a pole). A vertex where two slit edges meet
+                        // is a mid-slit split point (a cross-operand
+                        // subdivision landing at the far equator): the slit
+                        // passes THROUGH it and its plane-side is noise.
+                        let mut ends: Vec<(crate::entity::VertexKey, u32)> = Vec::new();
+                        for lk2 in self
+                            .faces
+                            .get(face)
+                            .map(|f| f.loops.clone())
+                            .unwrap_or_default()
+                        {
+                            let Some(e2) = self.loops.get(lk2).and_then(|l| l.fin) else {
+                                continue;
+                            };
+                            let mut seen: Vec<crate::entity::EdgeKey> = Vec::new();
+                            let mut c2 = e2;
+                            loop {
+                                let Some(f2) = self.fins.get(c2) else { break };
+                                if !seen.contains(&f2.edge)
+                                    && let Some(e3) = self.edges.get(f2.edge)
+                                    && e3.radial.len() >= 2
+                                    && e3.radial.iter().all(|&rf| {
+                                        self.fins
+                                            .get(rf)
+                                            .and_then(|x| self.loops.get(x.owner))
+                                            .map(|x| x.face)
+                                            == Some(face)
+                                    })
+                                {
+                                    seen.push(f2.edge);
+                                    for vk2 in [e3.bounds.0, e3.bounds.1] {
+                                        match ends.iter_mut().find(|(v, _)| *v == vk2) {
+                                            Some((_, n)) => *n += 1,
+                                            None => ends.push((vk2, 1)),
+                                        }
+                                    }
+                                }
+                                c2 = f2.next;
+                                if c2 == e2 {
+                                    break;
+                                }
+                            }
+                        }
+                        let mut slit_side: Option<f64> = None;
+                        let mut conflict = false;
+                        for (vk2, val) in ends {
+                            if val != 1 {
+                                continue; // mid-slit split point: side-noise
+                            }
+                            let Some(p) = self.vertices.get(vk2).map(|x| x.point) else {
+                                continue;
+                            };
+                            let w = p - cir.center;
+                            let nrm = cir.x_axis.cross(cir.y_axis);
+                            let off_circle = w.dot(nrm).abs() > 1e-7
+                                || ((w - nrm * w.dot(nrm)).norm() - cir.radius).abs() > 1e-7;
+                            if !off_circle {
+                                continue;
+                            }
+                            let s = (p - cir.center).dot(ax);
+                            if s.abs() <= 1e-9 {
+                                continue;
+                            }
+                            match slit_side {
+                                None => slit_side = Some(s),
+                                Some(prev) if prev.signum() != s.signum() => {
+                                    conflict = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                        if !conflict
+                            && let Some(s) = slit_side
+                        {
+                            let apex = center + ax * (radius * s.signum());
+                            if ((apex - center).norm() - radius).abs()
+                                < 1e-6 * radius.max(1.0)
+                            {
+                                return Some(apex);
+                            }
+                        }
+                    }
+                    // Side WITNESS second: a boundary vertex OFF this rim
                     // circle (a pole at the end of a seam stub, after the
                     // seam-crossing imprint) tells directly which side of
                     // the rim this face occupies. The orientation rule
@@ -1747,14 +1847,27 @@ impl Body {
                     // is the face's whole boundary): the orientation rule.
                     // Into-face = surface-tangent to the LEFT of the
                     // curve-ordered traversal, flipped for an inner ring.
+                    //
+                    // STASHED, not returned: the rule reads the carrier
+                    // tangent and the loop kind but not the rim's
+                    // orientation relative to the sphere frame, so a
+                    // rim-only disc whose rim plane is PARALLEL to the
+                    // frame axis (the pole-axis lens family) gets the
+                    // wrong side from it. The VERIFIED paths below (loop
+                    // centroid + the (u, v) grid scan, both
+                    // point_in_face_uv-checked) get first claim; the rule
+                    // stays the last resort for the seamed faces those
+                    // cannot resolve.
                     let mut into = n.cross(t);
                     if inner {
                         into = into * -1.0;
                     }
                     let sign = if into.dot(ax) >= 0.0 { 1.0 } else { -1.0 };
                     let apex = center + ax * (radius * sign);
-                    if ((apex - center).norm() - radius).abs() < 1e-6 * radius.max(1.0) {
-                        return Some(apex);
+                    if rule_apex.is_none()
+                        && ((apex - center).norm() - radius).abs() < 1e-6 * radius.max(1.0)
+                    {
+                        rule_apex = Some(apex);
                     }
                 }
                 cur = fin.next;
@@ -1855,7 +1968,9 @@ impl Body {
                 }
             }
         }
-        None
+        // The stashed orientation-rule apex: last resort for faces the
+        // verified paths could not resolve (see the rule's comment above).
+        rule_apex
     }
 
     pub(crate) fn face_interior_point(&self, face: FaceKey) -> Option<keel_math::vec::Vec3> {
