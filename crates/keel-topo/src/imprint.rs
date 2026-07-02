@@ -692,6 +692,38 @@ impl Body {
         let (pt, n) = closed_curve_plane(curve).ok_or(TopoError::Precondition(
             "crossing imprint: non-planar curve",
         ))?;
+        // TWO-CROSSING dispatch (the sphere lens): a closed rim on a SPHERE
+        // crosses the meridian slit TWICE (unlike a cylinder wrap, which
+        // crosses each ruling once). The antipodal single-crossing recipe
+        // below then leaves the second crossing UNSPLIT on the seam: one
+        // cap inherits a slit spanning both sides of the rim plane (a
+        // malformed face whose boundary holds far-side points, defeating
+        // every interior-point witness downstream -- the sphere-sphere
+        // lens classified sphere A's caps identically and never
+        // assembled). Route to the double-crossing surgery, which splits
+        // the seam at BOTH crossings and imprints the rim as two open
+        // arcs: two clean half-caps + the rest.
+        if let Curve3::Circle(ci) = curve {
+            let crossings = self.find_planar_seam_crossings(face, pt, n, tol.max(1e-7));
+            if crossings.len() == 2 {
+                return self.imprint_closed_curve_double_crossing(
+                    face,
+                    ci.clone(),
+                    &pcurve,
+                    &crossings,
+                    tol,
+                );
+            }
+            // ZERO genuine crossings: the dispatcher's coarse test was
+            // wrong (sphere B of the lens: its rim lies entirely on the
+            // far side of its own seam; the old span logic saw a PHANTOM
+            // antipodal crossing and the antipodal surgery fabricated the
+            // malformed pole-slit cap). The rim is a contractible interior
+            // ring -- route to the ring imprint.
+            if crossings.is_empty() {
+                return self.imprint_closed_curve(face, curve, tol);
+            }
+        }
         let (crossed_edge, p) = self.find_planar_seam_crossing(face, pt, n, tol.max(1e-7))?;
         // The wrap circle is a NON-contractible loop, so a single closed
         // mef would bound a degenerate disc. Split it into TWO ARCS at
@@ -765,6 +797,453 @@ impl Body {
             edge: arc1_edge,
             faces: vec![face, new_face],
         })
+    }
+
+    /// The DOUBLE-CROSSING closed-rim imprint (the sphere lens): a closed
+    /// CIRCLE rim whose plane crosses the face's seam boundary at exactly
+    /// two points. Splits the seam at BOTH crossings (the between-crossings
+    /// seam sub-arc becomes the shared edge of the two half-caps), then
+    /// imprints the rim as two open arcs with two `split_face` cuts -- one
+    /// per fin of that sub-arc, each cutting off a clean 2-fin half-cap
+    /// (rim arc + seam arc, both radial-2 real boundaries). Result: THREE
+    /// faces -- two half-caps on the pole-less side and the rest carrying
+    /// the dangling pole slits. Every face is a spherical polygon of circle
+    /// arcs, the shape the downstream cap/arc-plane machinery handles.
+    fn imprint_closed_curve_double_crossing(
+        &mut self,
+        face: FaceKey,
+        rim: keel_geom::curve::Circle3,
+        pcurve: &keel_geom::nurbs_curve::NurbsCurve,
+        crossings: &[(crate::entity::EdgeKey, Vec3)],
+        tol: f64,
+    ) -> Result<ImprintReport, TopoError> {
+        use crate::entity::{EdgeKey, FinKey};
+        let tau = core::f64::consts::TAU;
+        let surf_key = self.faces.get(face).and_then(|f| f.surface);
+        // Face sense for the outward normal (the left-of-traversal side test).
+        let sense_sign = if surf_key.map(|(_, s)| s).unwrap_or(true) {
+            1.0
+        } else {
+            -1.0
+        };
+        let surf = self.face_analytic_surface(face)?;
+        // 1. Split the seam at both crossings, conic sweeps maintained. The
+        //    second crossing may land on a CHILD of the first split (both
+        //    crossings on one meridian edge), so re-locate it after split 1.
+        let (e1, p1) = crossings[0];
+        let (_e2, p2) = crossings[1];
+        if (p1 - p2).norm() <= tol {
+            return Err(TopoError::Precondition(
+                "double crossing: coincident crossings",
+            ));
+        }
+        let v1 = self.split_seam_edge_at(e1, p1)?;
+        let e2 = self
+            .edge_containing_seam_point(face, p2, tol)
+            .ok_or(TopoError::Precondition(
+                "double crossing: second crossing lost after first split",
+            ))?;
+        let v2 = self.split_seam_edge_at(e2, p2)?;
+        // 2. The between-crossings seam sub-arc: the edge bounded by exactly
+        //    {v1, v2}.
+        let mid_edge: EdgeKey = self
+            .edges
+            .iter()
+            .find(|(_, e)| {
+                (e.bounds.0 == v1 && e.bounds.1 == v2) || (e.bounds.0 == v2 && e.bounds.1 == v1)
+            })
+            .map(|(k, _)| k)
+            .ok_or(TopoError::Precondition(
+                "double crossing: no seam sub-arc between the crossings",
+            ))?;
+        let mid_fins: Vec<FinKey> = self
+            .edges
+            .get(mid_edge)
+            .map(|e| e.radial.clone())
+            .ok_or(TopoError::StaleKey)?;
+        if mid_fins.len() != 2 {
+            return Err(TopoError::Precondition(
+                "double crossing: seam sub-arc is not a slit",
+            ));
+        }
+        // Rim angles of the crossings, and the seam sub-arc's geometric
+        // midpoint (for the side test).
+        let ang = |p: Vec3| -> f64 {
+            let w = p - rim.center;
+            w.dot(rim.y_axis).atan2(w.dot(rim.x_axis))
+        };
+        let mid_pt = {
+            let e = self.edges.get(mid_edge).ok_or(TopoError::StaleKey)?;
+            let (a, b) = (
+                self.vertices
+                    .get(e.bounds.0)
+                    .map(|v| v.point)
+                    .ok_or(TopoError::StaleKey)?,
+                self.vertices
+                    .get(e.bounds.1)
+                    .map(|v| v.point)
+                    .ok_or(TopoError::StaleKey)?,
+            );
+            // The chord midpoint projected to the surface: on the seam arc
+            // for any sub-arc under half a turn (the crossing splits
+            // guarantee that).
+            let m = (a + b) * 0.5;
+            match &surf {
+                keel_geom::surface::Surface3::Sphere(s) => {
+                    let d = m - s.frame.origin;
+                    let dn = d.norm();
+                    if dn < 1e-12 {
+                        return Err(TopoError::Precondition(
+                            "double crossing: degenerate seam midpoint",
+                        ));
+                    }
+                    s.frame.origin + d * (s.radius / dn)
+                }
+                _ => m,
+            }
+        };
+        let outward_at = |p: Vec3| -> Vec3 {
+            match &surf {
+                keel_geom::surface::Surface3::Sphere(s) => {
+                    (p - s.frame.origin) * (sense_sign / s.radius)
+                }
+                _ => Vec3::new(0.0, 0.0, 0.0),
+            }
+        };
+        // 3. One split_face per mid-edge fin: cut off the 2-fin half-cap
+        //    [f, rim-arc]. The rim-arc HALF is chosen by the left-of-
+        //    traversal rule: the loop bounds its interior to the LEFT, so
+        //    the cut-off face's rim arc lies on the side n x t of the seam
+        //    (t = f's traversal direction at the seam midpoint). The two
+        //    fins traverse opposite ways, so the cuts take complementary
+        //    halves by construction.
+        let mut rim_edges: Vec<EdgeKey> = Vec::new();
+        let mut new_faces: Vec<FaceKey> = Vec::new();
+        for fk in mid_fins {
+            let fin = self.fins.get(fk).ok_or(TopoError::StaleKey)?;
+            let lp = fin.owner;
+            // f's traversal endpoints (start -> end).
+            let e = self.edges.get(fin.edge).ok_or(TopoError::StaleKey)?;
+            let (b0, b1) = e.bounds;
+            let (vs, ve) = if fin.forward { (b0, b1) } else { (b1, b0) };
+            let ps = self
+                .vertices
+                .get(vs)
+                .map(|v| v.point)
+                .ok_or(TopoError::StaleKey)?;
+            let pe = self
+                .vertices
+                .get(ve)
+                .map(|v| v.point)
+                .ok_or(TopoError::StaleKey)?;
+            // prev fin in the loop (the fin whose next is f).
+            let entry = self
+                .loops
+                .get(lp)
+                .and_then(|l| l.fin)
+                .ok_or(TopoError::StaleKey)?;
+            let mut prev = entry;
+            loop {
+                let nx = self.fins.get(prev).map(|x| x.next).ok_or(TopoError::StaleKey)?;
+                if nx == fk {
+                    break;
+                }
+                prev = nx;
+                if prev == entry {
+                    return Err(TopoError::Precondition(
+                        "double crossing: mid fin not in its loop",
+                    ));
+                }
+            }
+            // Side test: interior on the LEFT of traversal.
+            let n_out = outward_at(mid_pt);
+            let t_dir = pe - ps;
+            let left = n_out.cross(t_dir);
+            if left.norm() < 1e-12 {
+                return Err(TopoError::Precondition(
+                    "double crossing: degenerate traversal",
+                ));
+            }
+            // Candidate rim halves from ang(ps): signed sweeps d and its
+            // complement (opposite direction around the rim).
+            let t_start = ang(ps);
+            let t_end = ang(pe);
+            let mut d = t_end - t_start;
+            while d <= -core::f64::consts::PI {
+                d += tau;
+            }
+            while d > core::f64::consts::PI {
+                d -= tau;
+            }
+            let d_other = d - tau * d.signum();
+            let pick = [d, d_other]
+                .into_iter()
+                .find(|s| {
+                    let mid_arc = rim.point(t_start + 0.5 * s);
+                    (mid_arc - mid_pt).dot(left) > 0.0
+                })
+                .ok_or(TopoError::Precondition(
+                    "double crossing: no rim half on the interior side",
+                ))?;
+            let out = self.split_face(prev, fk, surf_key)?;
+            // Geometry: the rim curve on the new edge, with the chosen
+            // half's sweep. split_face's edge runs end(prev)=vs ->
+            // end(f)=ve; if the stored bounds are reversed, the sweep is
+            // measured from the other crossing in the opposite direction.
+            let ckey = self.add_curve(Curve3::Circle(rim.clone()));
+            if let Some(ed) = self.edges.get_mut(out.edge) {
+                ed.curve = Some((ckey, true));
+                ed.arc_sweep = Some(if ed.bounds.0 == vs { pick } else { -pick });
+            }
+            let pkey = self.add_curve(Curve3::Nurbs(pcurve.clone()));
+            let radial = self
+                .edges
+                .get(out.edge)
+                .map(|e| e.radial.clone())
+                .unwrap_or_default();
+            for rf in radial {
+                if let Some(f) = self.fins.get_mut(rf) {
+                    f.pcurve = Some((pkey, true));
+                }
+            }
+            if let Some((sk, sense)) = surf_key
+                && let Some(nf) = self.faces.get_mut(out.face_new)
+            {
+                nf.surface = Some((sk, sense));
+            }
+            rim_edges.push(out.edge);
+            new_faces.push(out.face_new);
+        }
+        self.debug_validate();
+        let mut faces = vec![face];
+        faces.extend(new_faces);
+        Ok(ImprintReport {
+            edge: rim_edges[0],
+            faces,
+        })
+    }
+
+    /// Split a SEAM edge at `p`, maintaining conic children's arc sweeps
+    /// (the sphere meridian is a circle arc; a straight cylinder seam has
+    /// nothing to maintain). Returns the new vertex.
+    fn split_seam_edge_at(
+        &mut self,
+        edge: crate::entity::EdgeKey,
+        p: Vec3,
+    ) -> Result<crate::entity::VertexKey, TopoError> {
+        let tau = core::f64::consts::TAU;
+        // Parent conic data BEFORE the split.
+        let conic = self.edges.get(edge).and_then(|e| {
+            let (ck, _) = e.curve?;
+            match self.curves.get(ck) {
+                Some(Curve3::Circle(c)) => {
+                    let ang = |q: Vec3| {
+                        let w = q - c.center;
+                        w.dot(c.y_axis).atan2(w.dot(c.x_axis))
+                    };
+                    let a0 = self.vertices.get(e.bounds.0).map(|v| ang(v.point))?;
+                    let a1 = self.vertices.get(e.bounds.1).map(|v| ang(v.point))?;
+                    let ap = ang(p);
+                    // Parent sweep: recorded, or the same convention the
+                    // crossing finder uses -- ANTIPODAL bounds with no sweep
+                    // are the carrier's first half (+pi from bounds.0, the
+                    // `sphere()` seam construction); otherwise short-way.
+                    let s = e.arc_sweep.unwrap_or_else(|| {
+                        let mut d = a1 - a0;
+                        while d <= -core::f64::consts::PI {
+                            d += tau;
+                        }
+                        while d > core::f64::consts::PI {
+                            d -= tau;
+                        }
+                        if d.abs() < 1e-9 || (d.abs() - core::f64::consts::PI).abs() < 1e-9 {
+                            core::f64::consts::PI
+                        } else {
+                            d
+                        }
+                    });
+                    let rel = if s >= 0.0 {
+                        (ap - a0).rem_euclid(tau)
+                    } else {
+                        -((a0 - ap).rem_euclid(tau))
+                    };
+                    Some((rel, s))
+                }
+                _ => None,
+            }
+        });
+        let out = self.split_edge(edge, p)?;
+        if let Some((rel, s)) = conic {
+            self.set_edge_arc_sweep(out.edge_a, rel);
+            self.set_edge_arc_sweep(out.edge_b, s - rel);
+        }
+        Ok(out.vertex)
+    }
+
+    /// The boundary edge of `face` whose arc geometrically contains `p`
+    /// strictly in its interior (endpoint hits excluded). Used to re-locate
+    /// the second seam crossing after the first split re-keyed the edge.
+    fn edge_containing_seam_point(
+        &self,
+        face: FaceKey,
+        p: Vec3,
+        tol: f64,
+    ) -> Option<crate::entity::EdgeKey> {
+        for lk in self.faces.get(face).map(|f| f.loops.clone())? {
+            let entry = self.loops.get(lk).and_then(|l| l.fin)?;
+            let mut cur = entry;
+            loop {
+                let fin = self.fins.get(cur)?;
+                let e = self.edges.get(fin.edge)?;
+                let (a, b) = (
+                    self.vertices.get(e.bounds.0).map(|v| v.point)?,
+                    self.vertices.get(e.bounds.1).map(|v| v.point)?,
+                );
+                if (p - a).norm() > tol && (p - b).norm() > tol {
+                    // Interior containment via the fin's own samples.
+                    if let Some(samples) = self.fin_curve_samples(cur, 64) {
+                        let near = samples
+                            .iter()
+                            .map(|q| (*q - p).norm())
+                            .fold(f64::INFINITY, f64::min);
+                        // Sample spacing bound: accept when p is closer to
+                        // this arc than half the max sample gap.
+                        let gap = samples
+                            .windows(2)
+                            .map(|w| (w[1] - w[0]).norm())
+                            .fold(0.0_f64, f64::max);
+                        if near <= (gap * 0.75).max(tol) {
+                            return Some(fin.edge);
+                        }
+                    }
+                }
+                cur = fin.next;
+                if cur == entry {
+                    break;
+                }
+            }
+        }
+        None
+    }
+
+    /// ALL crossings of the closed curve's plane with the face's seam
+    /// boundary (line and circle-arc seam edges), deduplicated by point.
+    /// The plural companion of `find_planar_seam_crossing`.
+    fn find_planar_seam_crossings(
+        &self,
+        face: FaceKey,
+        pt: Vec3,
+        n: Vec3,
+        tol: f64,
+    ) -> Vec<(crate::entity::EdgeKey, Vec3)> {
+        let mut out: Vec<(crate::entity::EdgeKey, Vec3)> = Vec::new();
+        let mut seen_edges: Vec<crate::entity::EdgeKey> = Vec::new();
+        let loops = self
+            .faces
+            .get(face)
+            .map(|f| f.loops.clone())
+            .unwrap_or_default();
+        for lk in loops {
+            let Some(entry) = self.loops.get(lk).and_then(|l| l.fin) else {
+                continue;
+            };
+            let mut cur = entry;
+            loop {
+                let Some(fin) = self.fins.get(cur) else { break };
+                let ek = fin.edge;
+                if !seen_edges.contains(&ek)
+                    && let Some(e) = self.edges.get(ek)
+                {
+                    seen_edges.push(ek);
+                    let ecurve = e.curve.and_then(|(ck, _)| self.curves.get(ck)).cloned();
+                    let (a, b) = (
+                        self.vertices.get(e.bounds.0).map(|v| v.point),
+                        self.vertices.get(e.bounds.1).map(|v| v.point),
+                    );
+                    if matches!(ecurve, Some(Curve3::Line(_)) | None)
+                        && let (Some(a), Some(b)) = (a, b)
+                    {
+                        let denom = (b - a).dot(n);
+                        if denom.abs() > 1e-12 {
+                            let t = (pt - a).dot(n) / denom;
+                            if t > 1e-6 && t < 1.0 - 1e-6 {
+                                out.push((ek, a + (b - a) * t));
+                            }
+                        }
+                    }
+                    if let Some(Curve3::Circle(ci)) = ecurve {
+                        let ca = ci.x_axis.dot(n) * ci.radius;
+                        let cb = ci.y_axis.dot(n) * ci.radius;
+                        let cc = (pt - ci.center).dot(n);
+                        let rr = ca.hypot(cb);
+                        if rr > 1e-12 && cc.abs() < rr {
+                            let phi = cb.atan2(ca);
+                            let dc = (cc / rr).clamp(-1.0, 1.0).acos();
+                            // Each carrier candidate must lie strictly
+                            // INTERIOR to the edge's actual ARC, decided in
+                            // the carrier's own angles from bounds.0. The
+                            // sweep: recorded arc_sweep when present; a
+                            // pole-to-pole seam with ANTIPODAL bounds and no
+                            // sweep is +pi from bounds.0 BY CONSTRUCTION
+                            // (`sphere()` attaches the meridian carrier so
+                            // the seam is its first half); otherwise the
+                            // short-way endpoint default. (A raw sample-span
+                            // test cannot decide this: a sweep-less edge
+                            // samples the FULL carrier, admitting the
+                            // PHANTOM antipodal candidate -- a latitude ring
+                            // then read two crossings where it has one.)
+                            if let (Some(pa), Some(pb)) = (a, b) {
+                                let tau = core::f64::consts::TAU;
+                                let ang = |p: Vec3| {
+                                    let w = p - ci.center;
+                                    w.dot(ci.y_axis).atan2(w.dot(ci.x_axis))
+                                };
+                                let a0 = ang(pa);
+                                let s = e.arc_sweep.unwrap_or_else(|| {
+                                    let mut d = ang(pb) - a0;
+                                    while d <= -core::f64::consts::PI {
+                                        d += tau;
+                                    }
+                                    while d > core::f64::consts::PI {
+                                        d -= tau;
+                                    }
+                                    if d.abs() < 1e-9 || (d.abs() - core::f64::consts::PI).abs() < 1e-9 {
+                                        core::f64::consts::PI
+                                    } else {
+                                        d
+                                    }
+                                });
+                                let eps = 1e-6;
+                                for cand in [phi + dc, phi - dc] {
+                                    let rel = if s >= 0.0 {
+                                        (cand - a0).rem_euclid(tau)
+                                    } else {
+                                        -((a0 - cand).rem_euclid(tau))
+                                    };
+                                    if rel.abs() > eps && rel.abs() < s.abs() - eps {
+                                        out.push((ek, ci.point(cand)));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                cur = fin.next;
+                if cur == entry {
+                    break;
+                }
+            }
+        }
+        // Dedup by point (a slit edge shows both crossings once thanks to the
+        // per-edge visit guard; distinct edges could still meet at a shared
+        // crossing vertex region).
+        let mut dedup: Vec<(crate::entity::EdgeKey, Vec3)> = Vec::new();
+        for (ek, p) in out {
+            if !dedup.iter().any(|(_, q)| (*q - p).norm() <= tol.max(1e-9)) {
+                dedup.push((ek, p));
+            }
+        }
+        dedup
     }
 
     /// The CROSSING-PAIR arrangement imprint (task 29, the equal-radii

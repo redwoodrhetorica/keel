@@ -2465,10 +2465,13 @@ impl Body {
         // A spherical POLYGON face (the vertex-blend octant, item 51):
         // bounded by OPEN circle arcs, each lying in a plane; keep the
         // triangles on the face side of EVERY arc plane (side = where
-        // the boundary-vertex average lies).
+        // the boundary-vertex average lies). SLIT edges (both fins on this
+        // face -- the sphere's own meridian seam, or a pole bridge) are NOT
+        // boundaries and are SKIPPED: a slit's carrier plane must never
+        // clip (the full primitive sphere would clip to a hemisphere).
         let mut arc_planes: Vec<(Vec3, Vec3, f64)> = Vec::new();
         if cap.is_none() {
-            let mut planes: Vec<(Vec3, Vec3)> = Vec::new();
+            let mut planes: Vec<(Vec3, Vec3, Vec3)> = Vec::new();
             let mut avg = Vec3::ZERO;
             let mut n_pts = 0usize;
             for lk in self
@@ -2484,10 +2487,43 @@ impl Body {
                     if ed.is_closed() {
                         continue;
                     }
+                    let slit = ed.radial.len() >= 2
+                        && ed.radial.iter().all(|&rf| {
+                            self.fins
+                                .get(rf)
+                                .and_then(|x| self.loops.get(x.owner))
+                                .map(|x| x.face)
+                                == Some(face)
+                        });
+                    if slit {
+                        continue;
+                    }
                     if let Some((ck, _)) = ed.curve
                         && let Some(keel_geom::curve::Curve3::Circle(ci)) = self.curves.get(ck)
                     {
-                        planes.push((ci.center, ci.x_axis.cross(ci.y_axis)));
+                        // Arc midpoint: swept from bounds.0 when recorded,
+                        // else the chord midpoint projected to the sphere
+                        // (identical for any arc under half a turn).
+                        let (a, b) = (
+                            self.vertices.get(ed.bounds.0).map(|x| x.point),
+                            self.vertices.get(ed.bounds.1).map(|x| x.point),
+                        );
+                        let mid = match (ed.arc_sweep, a) {
+                            (Some(s), Some(pa)) => {
+                                let w = pa - ci.center;
+                                let t0 = w.dot(ci.y_axis).atan2(w.dot(ci.x_axis));
+                                Some(ci.point(t0 + 0.5 * s))
+                            }
+                            (None, Some(pa)) => b.map(|pb| {
+                                let m = (pa + pb) * 0.5 - center;
+                                let mn = m.norm();
+                                if mn < 1e-12 { (pa + pb) * 0.5 } else { center + m * (radius / mn) }
+                            }),
+                            _ => None,
+                        };
+                        if let Some(m) = mid {
+                            planes.push((ci.center, ci.x_axis.cross(ci.y_axis), m));
+                        }
                     }
                     for v in [ed.bounds.0, ed.bounds.1] {
                         if let Some(p) = self.vertices.get(v).map(|x| x.point) {
@@ -2499,8 +2535,22 @@ impl Body {
             }
             if planes.len() >= 2 && n_pts > 0 {
                 let avg = avg * (1.0 / n_pts as f64);
-                for (q, n) in planes {
-                    let s = (avg - q).dot(n);
+                for (i, &(q, n, _)) in planes.iter().enumerate() {
+                    // Side witness: the OTHER boundary arcs' midpoints (a
+                    // 2-arc half-cap's vertices all lie ON both carriers, so
+                    // the old boundary-vertex average read side 0 and the
+                    // face meshed unclipped); the vertex average stays as
+                    // the fallback for shapes whose other-arc midpoints sit
+                    // on this plane too.
+                    let mut s = 0.0;
+                    for (j, &(_, _, m)) in planes.iter().enumerate() {
+                        if i != j {
+                            s += (m - q).dot(n);
+                        }
+                    }
+                    if s.abs() <= 1e-9 {
+                        s = (avg - q).dot(n);
+                    }
                     if s.abs() > 1e-12 {
                         arc_planes.push((q, n, s.signum()));
                     }
