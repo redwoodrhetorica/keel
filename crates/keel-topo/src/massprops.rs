@@ -876,6 +876,27 @@ impl Body {
                             non_iso = true;
                         }
                     }
+                    // A degree>=2 NURBS 3D boundary edge (an SSI seam or an
+                    // imprinted ring) is never an iso-parameter line of the
+                    // surface, so the face is NOT its pcurve endpoint box even
+                    // when the seam fins carry no pcurves at all -- the
+                    // imported boolean lateral with bore-hole ovals had only
+                    // its RIM pcurves, read as the full [0,tau]x[h] rectangle,
+                    // and the iso-rect integral counted the UNDRILLED wall
+                    // (the holes' flux, the entire removed volume, ignored;
+                    // the area witness below cannot catch a small-hole/big-
+                    // wall case). Flag non-iso: projected_rect_bounds then
+                    // rejects it (a NURBS oval is neither const-u nor const-v)
+                    // and the Green-slab integrates the actual loops.
+                    if matches!(
+                        self.edges
+                            .get(fin.edge)
+                            .and_then(|e| e.curve)
+                            .and_then(|(ck, _)| self.curves.get(ck)),
+                        Some(Curve3::Nurbs(n)) if n.degree() >= 2
+                    ) {
+                        non_iso = true;
+                    }
                     // Vertex witness for the v-extent guard.
                     for vk in [self.fin_start_vertex(cur), self.fin_end_vertex(cur)] {
                         if let Some(p) = vk.and_then(|v| self.vertices.get(v)).map(|x| x.point)
