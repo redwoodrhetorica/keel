@@ -1815,8 +1815,20 @@ impl Body {
                 }
             }
         }
+        // APEX PARITY: a full cone lateral closes at the APEX, not at a top
+        // rim, so the segs contain NO closing boundary above an interior
+        // point -- the upward even-odd ray then counted 0 (even = outside)
+        // for every true-interior cell and the stencil kept only the cells
+        // under an oval arc (the bored-cone lateral meshed 262 of ~4400
+        // cells, INVERTED). The ray exits the face's parameter region
+        // through the apex (the collapsed h = v_apex top edge): count that
+        // as one crossing whenever the band reaches the apex.
+        let apex_top = (hhi - v_apex).abs() <= 1e-9;
         let inside = |thc: f64, hc: f64| -> bool {
             let mut count = 0u32;
+            if apex_top && v_apex > hc {
+                count += 1;
+            }
             for &((ta, ha), (tb, hb)) in &segs {
                 let dab = wrap_pi(tb - ta);
                 if dab.abs() < 1e-12 {

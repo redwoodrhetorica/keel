@@ -5813,6 +5813,193 @@ fn cyl_cyl_op_volume(a: &Body, b: &Body, op: BoolOp) -> Option<f64> {
     })
 }
 
+/// Tight INDEPENDENT op-volume oracle for a cone + cylinder pair -- the cone
+/// analogue of [`cyl_cyl_op_volume`] (same lone-primitive guards, same
+/// deterministic midpoint voxel integral of the exact point-in-solid tests over
+/// the intersection bounding box; operand volumes are the exact closed forms).
+/// This is the WRONG-safety net for the general-axes cone/cyl class (Add 322):
+/// the pair previously had NO tight oracle, so a self-consistent wrong (the
+/// containment-probe class) was invisible to every gate.
+fn cone_cyl_op_volume(a: &Body, b: &Body, op: BoolOp) -> Option<f64> {
+    use keel_math::vec::Vec3;
+    let pi = core::f64::consts::PI;
+    // A lone finite cone: (cone surface, axial lo, axial hi), no other curved
+    // surface kind on the body.
+    let cone_of = |body: &Body| -> Option<(keel_geom::surface::Cone3, f64, f64)> {
+        let c = body
+            .face_keys()
+            .into_iter()
+            .find_map(|f| match body.face_surface3(f) {
+                Some(Surface3::Cone(c)) => Some(c),
+                _ => None,
+            })?;
+        let multi = body.face_keys().into_iter().any(|f| {
+            matches!(
+                body.face_surface3(f),
+                Some(Surface3::Sphere(_)) | Some(Surface3::Cylinder(_)) | Some(Surface3::Torus(_))
+            )
+        });
+        if multi {
+            return None;
+        }
+        let axis = c.frame.z;
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for t in body.facets(None) {
+            for p in t {
+                let h = (p - c.frame.origin).dot(axis);
+                lo = lo.min(h);
+                hi = hi.max(h);
+            }
+        }
+        (lo.is_finite() && hi > lo).then_some((c, lo, hi))
+    };
+    let cyl_of = |body: &Body| -> Option<(keel_geom::surface::Cylinder3, f64, f64)> {
+        let c = body
+            .face_keys()
+            .into_iter()
+            .find_map(|f| match body.face_surface3(f) {
+                Some(Surface3::Cylinder(c)) => Some(c),
+                _ => None,
+            })?;
+        let multi = body.face_keys().into_iter().any(|f| {
+            matches!(
+                body.face_surface3(f),
+                Some(Surface3::Sphere(_)) | Some(Surface3::Cone(_)) | Some(Surface3::Torus(_))
+            )
+        });
+        if multi {
+            return None;
+        }
+        let axis = c.frame.z;
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for t in body.facets(None) {
+            for p in t {
+                let h = (p - c.frame.origin).dot(axis);
+                lo = lo.min(h);
+                hi = hi.max(h);
+            }
+        }
+        (lo.is_finite() && hi > lo).then_some((c, lo, hi))
+    };
+    // Either operand order (cone op cyl / cyl op cone).
+    let (cone, nlo, nhi, cyl, clo, chi, cone_is_a) = match (cone_of(a), cyl_of(b)) {
+        (Some((cn, nl, nh)), Some((cy, cl, ch))) => (cn, nl, nh, cy, cl, ch, true),
+        _ => match (cyl_of(a), cone_of(b)) {
+            (Some((cy, cl, ch)), Some((cn, nl, nh))) => (cn, nl, nh, cy, cl, ch, false),
+            _ => return None,
+        },
+    };
+    let m = cone.half_angle.tan();
+    let r_at = |t: f64| cone.radius + t * m;
+    if r_at(nlo) < -1e-9 || r_at(nhi) < -1e-9 {
+        return None; // extent crosses the apex onto the far nappe: out of scope
+    }
+    // Exact frustum volume: pi * int (r0 + t m)^2 dt over [lo, hi].
+    let frustum = |lo: f64, hi: f64| -> f64 {
+        let f = |t: f64| {
+            cone.radius * cone.radius * t
+                + cone.radius * m * t * t
+                + m * m * t * t * t / 3.0
+        };
+        pi * (f(hi) - f(lo))
+    };
+    let v_cone = frustum(nlo, nhi);
+    let v_cyl = pi * cyl.radius * cyl.radius * (chi - clo);
+    let (va, vb) = if cone_is_a {
+        (v_cone, v_cyl)
+    } else {
+        (v_cyl, v_cone)
+    };
+    // Lone-primitive guard (see cyl_cyl_op_volume).
+    let prim_ok = |body: &Body, vprim: f64| {
+        body.mass_properties()
+            .is_ok_and(|m| m.volume.is_finite() && (m.volume - vprim).abs() <= 1e-2 * (1.0 + vprim))
+    };
+    if !(prim_ok(a, va) && prim_ok(b, vb)) {
+        return None;
+    }
+    let inside_cone = |p: Vec3| -> bool {
+        let d = p - cone.frame.origin;
+        let t = d.dot(cone.frame.z);
+        if t < nlo || t > nhi {
+            return false;
+        }
+        let radial = d - cone.frame.z * t;
+        radial.norm() <= r_at(t).max(0.0)
+    };
+    let inside_cyl = |p: Vec3| -> bool {
+        let d = p - cyl.frame.origin;
+        let t = d.dot(cyl.frame.z);
+        if t < clo || t > chi {
+            return false;
+        }
+        let radial = d - cyl.frame.z * t;
+        radial.norm() <= cyl.radius
+    };
+    // Tight box = intersection of the two solids' AABBs (the cone padded by its
+    // largest band radius).
+    let rmax = r_at(nlo).max(r_at(nhi)).max(0.0);
+    let aabb = |o: Vec3, z: Vec3, lo: f64, hi: f64, r: f64| -> (Vec3, Vec3) {
+        let c0 = o + z * lo;
+        let c1 = o + z * hi;
+        let pad = Vec3::new(
+            r * (1.0 - z.x * z.x).max(0.0).sqrt(),
+            r * (1.0 - z.y * z.y).max(0.0).sqrt(),
+            r * (1.0 - z.z * z.z).max(0.0).sqrt(),
+        );
+        (
+            Vec3::new(
+                c0.x.min(c1.x) - pad.x,
+                c0.y.min(c1.y) - pad.y,
+                c0.z.min(c1.z) - pad.z,
+            ),
+            Vec3::new(
+                c0.x.max(c1.x) + pad.x,
+                c0.y.max(c1.y) + pad.y,
+                c0.z.max(c1.z) + pad.z,
+            ),
+        )
+    };
+    let (la, ha) = aabb(cone.frame.origin, cone.frame.z, nlo, nhi, rmax);
+    let (lb, hb) = aabb(cyl.frame.origin, cyl.frame.z, clo, chi, cyl.radius);
+    let bmin = Vec3::new(la.x.max(lb.x), la.y.max(lb.y), la.z.max(lb.z));
+    let bmax = Vec3::new(ha.x.min(hb.x), ha.y.min(hb.y), ha.z.min(hb.z));
+    let ext = Vec3::new(bmax.x - bmin.x, bmax.y - bmin.y, bmax.z - bmin.z);
+    if !(ext.x > 0.0 && ext.y > 0.0 && ext.z > 0.0) {
+        return Some(match op {
+            BoolOp::Intersection => 0.0,
+            BoolOp::Union => va + vb,
+            BoolOp::Difference => va,
+        });
+    }
+    let longest = ext.x.max(ext.y).max(ext.z);
+    let cell = longest / 224.0;
+    let n_of = |e: f64| ((e / cell).ceil() as usize).clamp(24, 360);
+    let (nx, ny, nz) = (n_of(ext.x), n_of(ext.y), n_of(ext.z));
+    let (dx, dy, dz) = (ext.x / nx as f64, ext.y / ny as f64, ext.z / nz as f64);
+    let cellvol = dx * dy * dz;
+    let mut hits = 0u64;
+    for ix in 0..nx {
+        let x = bmin.x + (ix as f64 + 0.5) * dx;
+        for iy in 0..ny {
+            let y = bmin.y + (iy as f64 + 0.5) * dy;
+            for iz in 0..nz {
+                let z = bmin.z + (iz as f64 + 0.5) * dz;
+                let p = Vec3::new(x, y, z);
+                if inside_cone(p) && inside_cyl(p) {
+                    hits += 1;
+                }
+            }
+        }
+    }
+    let inter = hits as f64 * cellvol;
+    Some(match op {
+        BoolOp::Intersection => inter,
+        BoolOp::Union => va + vb - inter,
+        BoolOp::Difference => va - inter,
+    })
+}
+
 /// A fault that is purely ADVISORY on a body the boolean has INDEPENDENTLY
 /// verified correct. The caller clears these only when the result passes the
 /// post-condition gate AND re-verifies as a watertight solid against the
@@ -6106,7 +6293,9 @@ fn assemble_boolean(
         // declines a correct result (band > oracle error). Any other pair: no
         // independent oracle, the other gates carry it.
         let tight_exact =
-            quadric_sphere_op_volume(a, b, op).or_else(|| cyl_cyl_op_volume(a, b, op));
+            quadric_sphere_op_volume(a, b, op)
+                .or_else(|| cyl_cyl_op_volume(a, b, op))
+                .or_else(|| cone_cyl_op_volume(a, b, op));
         let tight_ok = match tight_exact {
             Some(exact) => bm
                 .as_ref()

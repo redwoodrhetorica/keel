@@ -447,8 +447,43 @@ impl Body {
                     let a = self.vertices.get(e.bounds.0).map(|v| v.point);
                     let b = self.vertices.get(e.bounds.1).map(|v| v.point);
                     if is_line && let (Some(a), Some(b)) = (a, b) {
+                        // Coarse scan, then a TERNARY refinement around the
+                        // closest sample before the tolerance check. The raw
+                        // sample-only test passed for cyl/cyl wraps ONLY
+                        // because the SSI fit's parameter origin coincides
+                        // with the tool's own seam (same-surface
+                        // parameterization, sample 0 sits exactly on the
+                        // line); a wrap fit on the OTHER surface's parameters
+                        // (the cone/cyl oval) has no sample near the seam
+                        // and failed with "no seam-line crossing" even
+                        // though the curve crosses every ruling.
+                        let dist_at = |t: f64| {
+                            crate::boolean::seg_dist3(
+                                crate::boolean::curve_point(curve, t.rem_euclid(1.0)),
+                                a,
+                                b,
+                            )
+                        };
+                        let mut coarse: Option<(f64, f64)> = None;
                         for i in 0..N {
                             let t = i as f64 / N as f64;
+                            let d = dist_at(t);
+                            if coarse.is_none_or(|(_, bd)| d < bd) {
+                                coarse = Some((t, d));
+                            }
+                        }
+                        if let Some((t0, _)) = coarse {
+                            let (mut lo, mut hi) = (t0 - 1.0 / N as f64, t0 + 1.0 / N as f64);
+                            for _ in 0..80 {
+                                let m1 = lo + (hi - lo) / 3.0;
+                                let m2 = hi - (hi - lo) / 3.0;
+                                if dist_at(m1) <= dist_at(m2) {
+                                    hi = m2;
+                                } else {
+                                    lo = m1;
+                                }
+                            }
+                            let t = (0.5 * (lo + hi)).rem_euclid(1.0);
                             let pp = crate::boolean::curve_point(curve, t);
                             let d = crate::boolean::seg_dist3(pp, a, b);
                             if d <= tol && best.is_none_or(|(_, _, _, bd)| d < bd) {
