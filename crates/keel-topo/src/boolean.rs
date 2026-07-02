@@ -4958,10 +4958,25 @@ pub fn boolean_with(
             }
             verdict
         };
-        let (Some(a_in_b), Some(b_in_a)) = (probe(a, b), probe(b, a)) else {
-            return Err(BoolFault::AssemblyFailed(
-                "no seams and no unambiguous containment probe",
-            ));
+        // A MIXED / inconclusive probe (a multi-component array or mirror
+        // operand straddling the other body, or noise): FALL THROUGH to the
+        // full assembly rather than decline. With zero seams the pipeline is
+        // pure per-face classify + select + stitch -- exactly what the
+        // disconnected-union and cavity-difference arms below already rely
+        // on -- and it handles per-COMPONENT containment natively (an
+        // array's inside components drop, outside components stay). Any
+        // mis-selection is caught by the mass==mesh + op-volume + oracle
+        // gates: DECLINE, never WRONG.
+        let (verdict_a, verdict_b) = (probe(a, b), probe(b, a));
+        let (a_in_b, b_in_a) = match (verdict_a, verdict_b) {
+            (Some(x), Some(y)) => (x, y),
+            _ => {
+                let faults: Vec<BoolFault> = faults
+                    .into_iter()
+                    .filter(|f| !matches!(f, BoolFault::Coincident(..)))
+                    .collect();
+                return assemble_boolean(a, b, op, tol, &seams, faults, opts);
+            }
         };
         let done = |body: Body| -> Result<BoolResult, BoolFault> {
             // task 49: the no-seams shortcut trusts the containment probe, but
