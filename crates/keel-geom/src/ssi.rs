@@ -1078,22 +1078,25 @@ fn analytic_analytic(a: &Surface3, b: &Surface3, tol: f64) -> Result<SsiResult, 
 /// non-coaxial cylinder/sphere arm, and the non-coaxial cone/sphere arm.
 fn quadratic_branch_field(
     point_at: &dyn Fn(f64, f64) -> Vec3,
-    q2: f64,
-    coeffs: &dyn Fn(f64) -> (f64, f64),
+    coeffs: &dyn Fn(f64) -> (f64, f64, f64),
     tol: f64,
 ) -> Result<SsiResult, GeomError> {
-    if q2 <= 1e-18 {
-        return Err(GeomError::Degenerate);
-    }
+    // The leading coefficient may VARY with theta (a cone ruling against a
+    // cylinder implicit: q2 = |qb(dir(theta))|^2). A vanishing q2 anywhere
+    // sends a branch through infinity; treat that theta as branchless (D < 0)
+    // and let the fit certificate decline anything the samples cannot carry.
     let disc = |theta: f64| -> f64 {
-        let (q1, q0) = coeffs(theta);
+        let (q2, q1, q0) = coeffs(theta);
+        if q2 <= 1e-18 {
+            return -1.0;
+        }
         q1 * q1 - 4.0 * q2 * q0
     };
     let tau = core::f64::consts::TAU;
     const N: usize = 1024;
     let dvals: Vec<f64> = (0..N).map(|i| disc(tau * i as f64 / N as f64)).collect();
     let eval_branch = |theta: f64, sign: f64| -> Vec3 {
-        let (q1, q0) = coeffs(theta);
+        let (q2, q1, q0) = coeffs(theta);
         let d = (q1 * q1 - 4.0 * q2 * q0).max(0.0);
         let v = (-q1 + sign * d.sqrt()) / (2.0 * q2);
         point_at(theta, v)
@@ -1106,7 +1109,7 @@ fn quadratic_branch_field(
     // deviation against FRESH evaluator samples x the same SAFETY = 2
     // as the foreign pipeline; misses DECLINE.
     let fit_curve = |eval: &dyn Fn(f64) -> Vec3, t0: f64, t1: f64| -> Result<SsiCurve, GeomError> {
-        for &n_ctrl in &[16usize, 32, 64, 128, 256] {
+        for &n_ctrl in &[16usize, 32, 64, 128, 256, 512, 1024] {
             let m = 2 * n_ctrl + 1;
             let params: Vec<f64> = (0..m).map(|i| i as f64 / (m - 1) as f64).collect();
             let pts: Vec<Vec3> = params.iter().map(|&s| eval(t0 + s * (t1 - t0))).collect();
@@ -1292,17 +1295,17 @@ fn cylinder_cylinder(a: &Surface3, b: &Surface3, tol: f64) -> Result<SsiResult, 
     if q2 <= 1e-18 {
         return Err(GeomError::Degenerate);
     }
-    let coeffs = |theta: f64| -> (f64, f64) {
+    let coeffs = |theta: f64| -> (f64, f64, f64) {
         let c = ca.frame.origin + (ca.frame.x * theta.cos() + ca.frame.y * theta.sin()) * ca.radius;
         let w = qb(c - cb.frame.origin);
         let q1 = 2.0 * w.dot(qb(az));
         let q0 = w.dot(w) - cb.radius * cb.radius;
-        (q1, q0)
+        (q2, q1, q0)
     };
     let point_at = |theta: f64, v: f64| -> Vec3 {
         ca.frame.origin + (ca.frame.x * theta.cos() + ca.frame.y * theta.sin()) * ca.radius + az * v
     };
-    quadratic_branch_field(&point_at, q2, &coeffs, tol)
+    quadratic_branch_field(&point_at, &coeffs, tol)
 }
 
 fn plane_of(s: &Surface3) -> (&crate::surface::Frame3,) {
@@ -1617,12 +1620,9 @@ fn cone_cylinder(cone: &Surface3, cyl: &Surface3, tol: f64) -> Result<SsiResult,
     if m.abs() < 1e-12 {
         return Err(GeomError::Degenerate); // degenerate (cylinder-like) cone
     }
-    if z.cross(cy.frame.z).norm() > COINCIDENCE_ANG {
-        return Err(GeomError::Degenerate); // skew axes -> varying leading coeff (quartic), decline
-    }
-    // Axes parallel. Coaxial (offset within tol) -> the exact closed-form circle.
+    // Coaxial (parallel axes, offset within tol) -> the exact closed-form circle.
     let w = cy.frame.origin - c.frame.origin;
-    if (w - z * w.dot(z)).norm() <= tol {
+    if z.cross(cy.frame.z).norm() <= COINCIDENCE_ANG && (w - z * w.dot(z)).norm() <= tol {
         let t = (cy.radius - c.radius) / m; // axial height where cone radius == cyl radius
         let center = c.frame.origin + z * t;
         let circle = Circle3::new(center, c.frame.x, c.frame.y, cy.radius)?;
@@ -1633,23 +1633,35 @@ fn cone_cylinder(cone: &Surface3, cyl: &Surface3, tol: f64) -> Result<SsiResult,
             tol_achieved: 0.0,
         }]));
     }
-    // Parallel but OFFSET: the shared branch field. q2 = m^2 (constant);
-    // q1, q0 are the cylinder quadratic along the cone ruling at theta.
+    // General axes (parallel-offset, perpendicular, or skew): the shared
+    // branch field on the CONE ruling. The cylinder implicit |qb(P - O)|^2 =
+    // r^2 along P(theta, v) = O_c + rad(theta)*(r0 + v m) + z v is a
+    // quadratic in v whose leading coefficient |qb(dir(theta))|^2 (dir =
+    // m rad + z) VARIES with theta; the branch field carries that (a
+    // vanishing q2 theta reads branchless, and the certified fit declines
+    // what the samples cannot carry). For parallel axes this reduces to the
+    // old constant q2 = m^2; for perpendicular axes q2 = 1 + m^2 sin^2 >= 1.
+    // Far-nappe roots (r0 + v m < 0) land outside the trimmed face band and
+    // fall away at imprint, as in the parallel-offset case.
     let cz = cy.frame.z;
     let r0 = c.radius;
     let point_at = |theta: f64, v: f64| -> Vec3 {
         let rad = c.frame.x * theta.cos() + c.frame.y * theta.sin();
         c.frame.origin + rad * (r0 + v * m) + z * v
     };
-    let coeffs = |theta: f64| -> (f64, f64) {
+    let coeffs = |theta: f64| -> (f64, f64, f64) {
         let rad = c.frame.x * theta.cos() + c.frame.y * theta.sin();
         let dir = rad * m + z; // d(point_at)/dv
         let g0 = (c.frame.origin - cy.frame.origin) + rad * r0; // P0 - cyl_O
         let g0p = g0 - cz * g0.dot(cz);
-        let dirp = dir - cz * dir.dot(cz); // = m*rad for parallel axes
-        (2.0 * g0p.dot(dirp), g0p.dot(g0p) - cy.radius * cy.radius)
+        let dirp = dir - cz * dir.dot(cz);
+        (
+            dirp.dot(dirp),
+            2.0 * g0p.dot(dirp),
+            g0p.dot(g0p) - cy.radius * cy.radius,
+        )
     };
-    quadratic_branch_field(&point_at, m * m, &coeffs, tol)
+    quadratic_branch_field(&point_at, &coeffs, tol)
 }
 
 /// Cone x cone. PARALLEL axes only (offset apexes allowed). Parametrize the
@@ -1688,17 +1700,18 @@ fn cone_cone(a: &Surface3, b: &Surface3, tol: f64) -> Result<SsiResult, GeomErro
         let rad = cr.frame.x * theta.cos() + cr.frame.y * theta.sin();
         cr.frame.origin + rad * (r0 + v * mr) + z * v
     };
-    let coeffs = |theta: f64| -> (f64, f64) {
+    let coeffs = |theta: f64| -> (f64, f64, f64) {
         let rad = cr.frame.x * theta.cos() + cr.frame.y * theta.sin();
         let dir = rad * mr + z;
         let u = cr.frame.origin + rad * r0 - apex_i; // P0 - apex_i
         let (un, dn) = (u.dot(ni), dir.dot(ni));
         (
+            q2,
             2.0 * un * dn - 2.0 * cos2 * u.dot(dir),
             un * un - cos2 * u.dot(u),
         )
     };
-    quadratic_branch_field(&point_at, q2, &coeffs, tol)
+    quadratic_branch_field(&point_at, &coeffs, tol)
 }
 
 /// Cylinder x sphere (COAXIAL rung only): 0/1/2 exact circles at the axial
@@ -1720,18 +1733,18 @@ fn cylinder_sphere(cyl: &Surface3, sph: &Surface3, tol: f64) -> Result<SsiResult
         // v^2 + 2 (g . z) v + (|g|^2 - R^2) = 0, where g = (cross-section
         // point at theta) - C. Solve with the shared branch field (same
         // wrap/bite split and certified fit as the cylinder/cylinder rung).
-        let coeffs = |theta: f64| -> (f64, f64) {
+        let coeffs = |theta: f64| -> (f64, f64, f64) {
             let g = cy.frame.origin
                 + (cy.frame.x * theta.cos() + cy.frame.y * theta.sin()) * cy.radius
                 - s.frame.origin;
-            (2.0 * g.dot(z), g.dot(g) - s.radius * s.radius)
+            (1.0, 2.0 * g.dot(z), g.dot(g) - s.radius * s.radius)
         };
         let point_at = |theta: f64, v: f64| -> Vec3 {
             cy.frame.origin
                 + (cy.frame.x * theta.cos() + cy.frame.y * theta.sin()) * cy.radius
                 + z * v
         };
-        return quadratic_branch_field(&point_at, 1.0, &coeffs, tol);
+        return quadratic_branch_field(&point_at, &coeffs, tol);
     }
     let d = w.dot(z);
     let disc = s.radius * s.radius - cy.radius * cy.radius;
@@ -1786,17 +1799,17 @@ fn cone_sphere(cone: &Surface3, sph: &Surface3, tol: f64) -> Result<SsiResult, G
         let m = c.half_angle.tan();
         let r0 = c.radius;
         let dc = c.frame.origin - s.frame.origin;
-        let coeffs = |theta: f64| -> (f64, f64) {
+        let coeffs = |theta: f64| -> (f64, f64, f64) {
             let rad = c.frame.x * theta.cos() + c.frame.y * theta.sin();
             let g0 = dc + rad * r0;
             let dir = rad * m + c.frame.z;
-            (2.0 * g0.dot(dir), g0.dot(g0) - s.radius * s.radius)
+            (m * m + 1.0, 2.0 * g0.dot(dir), g0.dot(g0) - s.radius * s.radius)
         };
         let point_at = |theta: f64, v: f64| -> Vec3 {
             let rad = c.frame.x * theta.cos() + c.frame.y * theta.sin();
             c.frame.origin + rad * (r0 + v * m) + c.frame.z * v
         };
-        return quadratic_branch_field(&point_at, m * m + 1.0, &coeffs, tol);
+        return quadratic_branch_field(&point_at, &coeffs, tol);
     }
     let d = w.dot(z);
     let m = c.half_angle.tan();

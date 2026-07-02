@@ -4640,9 +4640,23 @@ pub fn boolean_with(
         // can ALL lie on the other's boundary (the pin's only vertices
         // are its rim seams, on the hole wall), where the winding is
         // noise around one half.
+        //
+        // CONSENSUS across every clear face witness, not the first one
+        // (DECLINE-never-WRONG): a missing seam can mean "SSI failed on a
+        // real crossing" (the cone/cyl quartic), and then the operands
+        // OVERLAP PARTIALLY -- one face sits inside the other body while
+        // another sits outside. The old first-witness return read such a
+        // pair as NESTED and cloned an operand: a self-consistent WRONG
+        // (cone n tool returned the whole tool; cone u tool returned the
+        // bare cone) that the op-volume bound below cannot catch, because
+        // a false containment lands EXACTLY on the bound's endpoint (the
+        // same value true containment produces). Genuinely nested or
+        // disjoint operands have every clear witness agreeing; any
+        // disagreement means partial overlap -> ambiguous -> decline.
         let probe = |of: &Body, against: &Body| -> Option<bool> {
             let eps = (shortest_edge(of) * 1e-3).clamp(1e-9, 1e-3);
             let against_tris = against.boundary_triangles();
+            let mut verdict: Option<bool> = None;
             for f in of.face_keys() {
                 let (Some(p), Some(n)) = (of.face_interior_point(f), of.face_outward_normal(f))
                 else {
@@ -4650,10 +4664,15 @@ pub fn boolean_with(
                 };
                 let w = crate::winding::gwn_over(&against_tris, p - n * eps);
                 if (w - 0.5).abs() > 0.25 {
-                    return Some(w > 0.5);
+                    let v = w > 0.5;
+                    match verdict {
+                        None => verdict = Some(v),
+                        Some(prev) if prev != v => return None, // mixed: partial overlap
+                        _ => {}
+                    }
                 }
             }
-            None
+            verdict
         };
         let (Some(a_in_b), Some(b_in_a)) = (probe(a, b), probe(b, a)) else {
             return Err(BoolFault::AssemblyFailed(

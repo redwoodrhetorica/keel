@@ -1311,12 +1311,12 @@ impl Body {
         project: &dyn Fn(Vec3) -> Vec3,
         outward: &dyn Fn(Vec3) -> Vec3,
     ) -> Vec<[Vec3; 3]> {
-        let b = self.window_loop_polyline(face, 64);
+        let b = self.window_loop_polyline(face, 192);
         let n = b.len();
         if n < 3 {
             return Vec::new();
         }
-        const R: usize = 6; // radial bands; ring 0 = shared boundary, last = anchor
+        const R: usize = 12; // radial bands; ring 0 = shared boundary, last = anchor
         let mut tris = Vec::with_capacity(n * 2 * R);
         let mut prev = b.clone();
         for r in 1..R {
