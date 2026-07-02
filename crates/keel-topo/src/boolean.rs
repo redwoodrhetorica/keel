@@ -1941,6 +1941,61 @@ impl Body {
                 if self.point_in_face_uv(face, (u, vlat), 1e-6) == crate::pmc::UvClass::In {
                     return Some(p);
                 }
+                // A rim-only OUTER loop of circle arcs of ONE carrier: the
+                // ring-imprint DISC, whose closed rim edge the stitch split
+                // into arcs at the partner operand's shared vertices. Such a
+                // disc is structurally POLE-LESS (a pole inside it would put
+                // the seam slit across the rim, which routes to the crossing
+                // imprint instead), so the centroid direction is its side --
+                // trusted WITHOUT uv verification, because the imported
+                // face's stale/missing pcurves defeat point_in_face_uv and
+                // the face otherwise falls to the last-resort orientation
+                // rule, which is side-blind for a rim plane parallel to the
+                // frame axis (the disc then TESSELLATED ITS COMPLEMENT: the
+                // lens's B-disc meshed the big cap, area 21.2 vs 7.1).
+                if !inner {
+                    let mut carrier: Option<(keel_math::vec::Vec3, f64)> = None;
+                    let mut single_circle = true;
+                    let mut c2 = entry;
+                    loop {
+                        let Some(f2) = self.fins.get(c2) else {
+                            single_circle = false;
+                            break;
+                        };
+                        match self
+                            .edges
+                            .get(f2.edge)
+                            .and_then(|e| e.curve)
+                            .and_then(|(ck, _)| self.curves.get(ck))
+                        {
+                            Some(keel_geom::curve::Curve3::Circle(ci)) => match carrier {
+                                None => carrier = Some((ci.center, ci.radius)),
+                                Some((cc, cr)) => {
+                                    if (cc - ci.center).norm() > 1e-7
+                                        || (cr - ci.radius).abs() > 1e-7
+                                    {
+                                        single_circle = false;
+                                        break;
+                                    }
+                                }
+                            },
+                            _ => {
+                                single_circle = false;
+                                break;
+                            }
+                        }
+                        c2 = f2.next;
+                        if c2 == entry {
+                            break;
+                        }
+                    }
+                    if single_circle
+                        && carrier.is_some()
+                        && self.faces.get(face).map(|f| f.loops.len()) == Some(1)
+                    {
+                        return Some(p);
+                    }
+                }
             }
         }
         // GENERAL grid fallback: scan the (u, v) domain for any point the
