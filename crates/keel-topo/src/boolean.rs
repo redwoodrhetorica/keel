@@ -1435,6 +1435,120 @@ impl Body {
         if hhi - hlo <= 1e-12 {
             return None;
         }
+        // HOLE-AWARE candidate scan (was a blind theta=pi midpoint, which
+        // lands exactly in a bore window whenever the tool crosses the
+        // lateral at theta=pi mid-height -- the steep-cone probe's rest
+        // face then classified INSIDE the r=0.4 tool and the whole result
+        // wrecked; the shallow probe only survived because its tool sat
+        // off mid-height). Candidates are verified by the same (theta, v)
+        // even-odd parity the tessellation stencil uses, including the
+        // apex virtual crossing.
+        {
+            use core::f64::consts::TAU;
+            let mut loop_pts: Vec<Vec<(f64, f64)>> = Vec::new();
+            let mut has_nurbs = false;
+            for lk in &loops {
+                let Some(entry) = self.loops.get(*lk).and_then(|l| l.fin) else {
+                    continue;
+                };
+                let mut pts: Vec<(f64, f64)> = Vec::new();
+                let mut cur = entry;
+                while let Some(fin) = self.fins.get(cur) {
+                    if matches!(
+                        self.edges.get(fin.edge).and_then(|e| e.curve).and_then(|(ck, _)| self.curves.get(ck)),
+                        Some(keel_geom::curve::Curve3::Nurbs(n)) if n.degree() >= 2
+                    ) {
+                        has_nurbs = true;
+                    }
+                    for p in self.fin_curve_samples(cur, 32).unwrap_or_default() {
+                        let d = p - origin;
+                        let vv = d.dot(ez);
+                        let w = d - ez * vv;
+                        pts.push((w.dot(ey).atan2(w.dot(ex)), vv));
+                    }
+                    cur = fin.next;
+                    if cur == entry {
+                        break;
+                    }
+                }
+                loop_pts.push(pts);
+            }
+            if has_nurbs {
+                let wrap_pi = |x: f64| {
+                    let mut a = x % TAU;
+                    if a >= core::f64::consts::PI {
+                        a -= TAU;
+                    }
+                    if a < -core::f64::consts::PI {
+                        a += TAU;
+                    }
+                    a
+                };
+                // Each LOCALIZED loop (theta span under half a turn: a bore
+                // WINDOW, a clean closed oval away from the apex) is an
+                // obstacle polygon. The full-ring outer loop is NOT used:
+                // its apex samples have garbage azimuths (radial ~ 0), and
+                // band membership vc in (hlo, hhi) already holds by
+                // construction, so only the windows can exclude a candidate.
+                let mut windows: Vec<Vec<(f64, f64)>> = Vec::new();
+                for pts in &loop_pts {
+                    if pts.len() < 6 {
+                        continue;
+                    }
+                    let mut th: Vec<f64> = pts.iter().map(|p| p.0).collect();
+                    for i in 1..th.len() {
+                        while th[i] - th[i - 1] > core::f64::consts::PI {
+                            th[i] -= TAU;
+                        }
+                        while th[i - 1] - th[i] > core::f64::consts::PI {
+                            th[i] += TAU;
+                        }
+                    }
+                    let span = th.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
+                        - th.iter().cloned().fold(f64::INFINITY, f64::min);
+                    if span < TAU * 0.5 {
+                        windows.push(pts.clone());
+                    }
+                }
+                let in_window = |thc: f64, hc: f64| -> bool {
+                    windows.iter().any(|poly| {
+                        let m = poly.len();
+                        let mut count = 0u32;
+                        for k in 0..m {
+                            let (ta, ha) = poly[k];
+                            let (tb, hb) = poly[(k + 1) % m];
+                            let dab = wrap_pi(tb - ta);
+                            if dab.abs() < 1e-12 {
+                                continue;
+                            }
+                            let s = wrap_pi(thc - ta) / dab;
+                            if !(0.0..1.0).contains(&s) {
+                                continue;
+                            }
+                            if ha + s * (hb - ha) > hc {
+                                count += 1;
+                            }
+                        }
+                        count % 2 == 1
+                    })
+                };
+                for j in 1..4 {
+                    let vc = hlo + (hhi - hlo) * j as f64 / 4.0;
+                    for k in 0..12 {
+                        let tc =
+                            wrap_pi(core::f64::consts::PI + (k as f64 + 0.37) * TAU / 12.0);
+                        if !in_window(tc, vc) {
+                            let r = (cone.radius + vc * slope).max(0.0);
+                            if r > 1e-9 {
+                                return Some(
+                                    origin + (ex * tc.cos() + ey * tc.sin()) * r + ez * vc,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let hmid = 0.5 * (hlo + hhi);
         let r = cone.radius + hmid * slope;
         Some(origin + ex * (-r) + ez * hmid)
