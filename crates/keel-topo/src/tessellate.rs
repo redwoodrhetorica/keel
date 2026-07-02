@@ -1798,8 +1798,22 @@ impl Body {
                 while let Some(fin) = self.fins.get(cur) {
                     for p in self.fin_curve_samples(cur, 32).unwrap_or_default() {
                         let w = p - origin;
-                        let wp = w - ez * w.dot(ez);
-                        pts.push((wp.dot(ey).atan2(wp.dot(ex)), w.dot(ez)));
+                        let v = w.dot(ez);
+                        let wp = w - ez * v;
+                        // A sample AT the apex has radial ~ 0: its azimuth is
+                        // atan2 noise (the steep cone read theta = pi where
+                        // the loop sits at theta = 0, minting a phantom
+                        // half-turn segment at v ~ apex that parity-flipped
+                        // HALF the stencil -- the bored 45-degree lateral
+                        // kept 3.5% of its cells). Inherit the previous
+                        // sample's azimuth: the slit approaches the apex at
+                        // constant theta, so continuity is exact.
+                        let th = if wp.norm() <= 1e-9 * (1.0 + v.abs()) {
+                            pts.last().map(|q| q.0).unwrap_or(0.0)
+                        } else {
+                            wp.dot(ey).atan2(wp.dot(ex))
+                        };
+                        pts.push((th, v));
                     }
                     cur = fin.next;
                     if cur == entry {
