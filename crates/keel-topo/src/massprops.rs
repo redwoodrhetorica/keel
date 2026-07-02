@@ -1563,18 +1563,44 @@ impl Body {
                 }
                 (s * r2).abs()
             };
-            let chosen = ip_pole.unwrap_or_else(|| {
-                let tess_area: f64 = self
-                    .tessellate_face(fk)
-                    .iter()
-                    .map(|t| 0.5 * (t[1] - t[0]).cross(t[2] - t[0]).norm())
-                    .sum();
+            let tess_area: f64 = self
+                .tessellate_face(fk)
+                .iter()
+                .map(|t| 0.5 * (t[1] - t[0]).cross(t[2] - t[0]).norm())
+                .sum();
+            let area_pick = || {
                 if (area_at(pole) - tess_area).abs() <= (area_at(-pole) - tess_area).abs() {
                     pole
                 } else {
                     -pole
                 }
-            });
+            };
+            let chosen = match ip_pole {
+                // CROSS-VALIDATE the interior-point pole against the area
+                // witness: the wrong pole reads the COMPLEMENT's area, so a
+                // strong contradiction (the ip pole's slab area is >2x off
+                // the face's own tessellated area while the other pole
+                // matches within 50%) means the interior point itself was
+                // untrustworthy -- an imported wrap cap whose loop kind
+                // reads Inner takes the rest-face ANTIPODE trust and lands
+                // at the far pole (the cyl/sphere WRAP D read the sphere
+                // complement, mass negative). When the tessellation is the
+                // broken side (the F1 caveat) both witnesses were wrong
+                // anyway and the gate declines either way.
+                Some(p) => {
+                    let a_ip = area_at(p);
+                    let a_other = area_at(-p);
+                    if tess_area > 1e-12
+                        && (a_ip - tess_area).abs() > tess_area
+                        && (a_other - tess_area).abs() < 0.5 * tess_area
+                    {
+                        -p
+                    } else {
+                        p
+                    }
+                }
+                None => area_pick(),
+            };
             if (chosen > 0.0 && v_max > pole - 1e-6) || (chosen < 0.0 && v_min < -pole + 1e-6) {
                 return Err(TopoError::Precondition(
                     "green-slab: boundary touches the anchor pole",
