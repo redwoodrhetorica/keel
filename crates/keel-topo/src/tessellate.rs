@@ -1395,7 +1395,6 @@ impl Body {
         // Collect the non-seam rim polylines (in loop-fin order).
         let mut rims: Vec<Vec<Vec3>> = Vec::new();
         let mut has_nurbs = false;
-        let mut has_circle = false;
         let mut cur = entry;
         loop {
             let fin = self.fins.get(cur)?;
@@ -1411,7 +1410,6 @@ impl Body {
                     rims.push(self.fin_curve_samples(cur, 96)?);
                 }
                 Some(keel_geom::curve::Curve3::Circle(_)) => {
-                    has_circle = true;
                     rims.push(self.fin_curve_samples(cur, 96)?);
                 }
                 _ => return None,
@@ -1426,7 +1424,6 @@ impl Body {
         // bored through a cylinder -- the entry+exit ovals). Both mesh as an
         // azimuth-merge strip between the two rims' shared fin samples; `prep`
         // below rejects any rim that does not actually encircle.
-        let _ = has_circle;
         if rims.len() != 2 || !has_nurbs {
             return None;
         }

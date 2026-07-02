@@ -8490,7 +8490,7 @@ fn imprint_operand(
             }
             members = keep;
         }
-        // MILLING SLOT (KEEL_MILL_FLOW): two open STRAIGHT rulings on a CYLINDER
+        // MILLING SLOT (live since Add 311): two open STRAIGHT rulings on a CYLINDER
         // lateral = a plane-cut flat/slot. A blind per-ruling split_face doubles
         // the seamed lateral (the seam is a re-used left/right bridge edge), so
         // route the PAIR to the open-ruling band split.
@@ -8827,45 +8827,16 @@ pub fn seam_curves(a: &Body, b: &Body, tol: f64) -> (Vec<SeamCurve>, Vec<BoolFau
             // 12.5 against the exact 16/3).
             let both_cyl = matches!(ref_a, SurfaceRef::Analytic(Surface3::Cylinder(_)))
                 && matches!(ref_b, SurfaceRef::Analytic(Surface3::Cylinder(_)));
-            // Non-coaxial cylinder/sphere: the lateral seam is a quartic the
-            // SSI now resolves analytically (cyl_quadratic_branch_field) and
-            // returns Empty when the sphere clears the lateral, but the
-            // sphere-side imprint/classify/mass do not yet assemble that
-            // family, and an off-axis sphere meeting only a cap exposes
-            // downstream assembly gaps (a grazing cyl - sph difference read
-            // ~1.7% over the cylinder's own volume). Decline the whole
-            // non-coaxial cyl/sphere class -- EXACTLY the prior blanket-Err
-            // behavior, same IntersectionFailed fault -- until that
-            // downstream lands; the SSI gateway is exercised by its own unit
-            // tests (ssi.rs). Coaxial cyl/sphere (exact circles) still
-            // assembles. Matches the SSI's own coaxiality threshold (> tol).
-            let cyl_sphere_wrap = match (&ref_a, &ref_b) {
-                (
-                    SurfaceRef::Analytic(Surface3::Cylinder(c)),
-                    SurfaceRef::Analytic(Surface3::Sphere(s)),
-                )
-                | (
-                    SurfaceRef::Analytic(Surface3::Sphere(s)),
-                    SurfaceRef::Analytic(Surface3::Cylinder(c)),
-                ) => {
-                    let w = s.frame.origin - c.frame.origin;
-                    let delta = (w - c.frame.z * w.dot(c.frame.z)).norm();
-                    // WRAP (sphere swallows the cross-section, R >= delta+r_cyl
-                    // -> two encircling loops -> a sphere band) still declines;
-                    // the WINDOW (single grazing loop) flows to the imprint. The
-                    // watertightness + op-bound gate backstops a malformed
-                    // result; the canonical-seam work makes the good ones PASS.
-                    delta > tol && s.radius + tol >= delta + c.radius
-                }
-                _ => false,
-            };
-            // WRAP un-gated (was KEEL_WRAP_FLOW): the sphere band assembles via the
-            // dossier-64 periodic split on the cylinder lateral + the sphere
-            // NURBS-cut faces. The TIGHT quadric_sphere_op_volume oracle (plus the
-            // watertight + mass==mesh gate) backstops a malformed result -> it
-            // DECLINES (WRONG-safe by construction): a correct wrap passes, a
-            // mis-classified one fails the independent volume truth and declines.
-            let _ = cyl_sphere_wrap;
+            // Non-coaxial cyl/sphere WRAP (Add 312, was KEEL_WRAP_FLOW): the
+            // sphere band assembles via the dossier-64 periodic split on the
+            // cylinder lateral + the sphere NURBS-cut faces, so the pair flows
+            // straight to the SSI/imprint below with no special-case gate. The
+            // TIGHT quadric_sphere_op_volume oracle (plus the watertight +
+            // mass==mesh gate) backstops a malformed result -> it DECLINES
+            // (WRONG-safe by construction): a correct wrap passes, a
+            // mis-classified one fails the independent volume truth. (The old
+            // wrap-detection predicate that gated this class off was removed
+            // with the flag.)
             // COINCIDENT cylinders (coaxial, equal radius: the mated
             // pin-in-hole laterals, dossier 39 sec 5) are the curved
             // on-on class, not a crossing: no seam, an informational
@@ -9110,24 +9081,19 @@ pub fn seam_curves(a: &Body, b: &Body, tol: f64) -> (Vec<SeamCurve>, Vec<BoolFau
                             );
                             let planar_curved = (is_plane(&ga) && is_curved(&gb))
                                 || (is_plane(&gb) && is_curved(&ga));
-                            // DORMANT milling-seam machinery (KEEL_MILL_FLOW) -- the
-                            // dual of drilling. Drilling imprints a CLOSED circle
-                            // (plane PERP to axis) and assembles; milling a flat/slot
-                            // is the same operation with the plane PARALLEL/OBLIQUE
-                            // to the axis, whose SSI is an OPEN ruling line / ellipse
-                            // arc. This clips that open seam to both faces and pushes
-                            // it. Default-OFF because the downstream open-chain
-                            // imprint cannot yet land a chain endpoint MID-ARC on a
-                            // CIRCULAR rim edge: edge_containing_point /
-                            // edge_on_face_containing / loop_edge_containing are
-                            // straight-segment only (linear a+ab*t), so a point on a
-                            // cylinder/cap rim circle reads INTERIOR and
-                            // imprint_open_chain declines ("open chain end not on
-                            // boundary"). Landing this needs curve-aware edge
-                            // containment + a circle/arc split_edge -- a core
-                            // primitive used across the assembler. Gated so the
-                            // default path is byte-identical (DECLINE-never-WRONG)
-                            // until that primitive lands and the soak re-validates.
+                            // Milling-seam arm (LIVE since Add 311; the old
+                            // KEEL_MILL_FLOW gate was removed when the class
+                            // landed) -- the dual of drilling. Drilling imprints
+                            // a CLOSED circle (plane PERP to axis) and
+                            // assembles; milling a flat/slot is the same
+                            // operation with the plane PARALLEL/OBLIQUE to the
+                            // axis, whose SSI is an OPEN ruling line / ellipse
+                            // arc. This clips that open seam to both faces and
+                            // pushes it; the paired open-ruling band split
+                            // (imprint_cylinder_lateral_slot ->
+                            // split_lateral_by_two_rulings) assembles it
+                            // downstream. Configurations the open-chain imprint
+                            // still cannot land decline honestly there.
                             if planar_curved {
                                 // (plane, plane-face-points, curved-face-points)
                                 let (pl, pts_pl, pts_cv) = if is_plane(&ga) {
