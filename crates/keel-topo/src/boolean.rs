@@ -6632,7 +6632,12 @@ fn assemble_boolean(
         .face_keys()
         .iter()
         .any(|&f| !matches!(body.face_surface3(f), Some(Surface3::Plane(_))));
-    let ok = if curved {
+    // Each arm yields (ok, why): `why` names the FIRST witness that declined
+    // (the gate-redesign audit: six witnesses shared one opaque string, so
+    // tessellator-attributed declines were indistinguishable from genuinely
+    // suspect geometry). Attribution only -- no band moves, every arm still
+    // declines exactly what it declined before.
+    let (ok, why) = if curved {
         // CURVED self-consistency (the M5 honesty-net upgrade): the
         // sense-exact mass and the chordal mesh must agree within a
         // CHORDAL band (2 percent: the adaptive tessellation's worst
@@ -6790,7 +6795,32 @@ fn assemble_boolean(
                 }
                 _ => false,
             };
-        (self_consistent || recovered) && bound_ok && tight_ok && mesh_consistent
+        // Witness attribution. The flux row splits by mesh closure: on a
+        // CRACKED mesh (open_ratio > 1e-3) both flux volumes are reference-
+        // dependent and unreliable, so the decline is tessellator-attributed
+        // (the audit's measured class: mesh-vs-mass within 3% while the
+        // single-reference tess drifts 5-20%); on a CLOSED mesh tess==mesh
+        // to f64 and a flux failure means the ANALYTIC MASS is the outlier.
+        let open = body.mesh_open_ratio();
+        let why = if !bound_ok {
+            "degenerate or self-inconsistent result (volume outside the operand op-bound)"
+        } else if !tight_ok {
+            "degenerate or self-inconsistent result (exact pair oracle disagrees with mass)"
+        } else if !mesh_consistent {
+            "degenerate or self-inconsistent result (mass vs component mesh > 25%)"
+        } else if !(self_consistent || recovered) {
+            if open > 1e-3 {
+                "degenerate or self-inconsistent result (flux inconsistency on a CRACKED mesh)"
+            } else {
+                "degenerate or self-inconsistent result (flux inconsistency on a closed mesh; analytic mass suspect)"
+            }
+        } else {
+            ""
+        };
+        (
+            (self_consistent || recovered) && bound_ok && tight_ok && mesh_consistent,
+            why,
+        )
     } else if let Ok(m) = body.mass_properties() {
         // SELF-CONSISTENCY gate (research file 47): for a well-formed
         // all-planar body the sense-exact mass_properties and the
@@ -6803,11 +6833,17 @@ fn assemble_boolean(
         // WORK is the boolean-assembly milestone, this stops the kernel
         // returning a wrong-positive body in the meantime.)
         let mv = body.mesh_volume();
-        m.volume.is_finite()
-            && m.volume > 0.0
-            && (m.volume - mv).abs() <= 1e-3 * (1.0 + m.volume.abs())
+        (
+            m.volume.is_finite()
+                && m.volume > 0.0
+                && (m.volume - mv).abs() <= 1e-3 * (1.0 + m.volume.abs()),
+            "degenerate or self-inconsistent result (planar mass != exact mesh)",
+        )
     } else {
-        false
+        (
+            false,
+            "degenerate or self-inconsistent result (mass declined; no positive volume witness)",
+        )
     };
     // A valid solid never has a non-finite or NEGATIVE mesh volume. A NaN or
     // negative mesh is a broken (inverted/degenerate) result that the volume
@@ -6816,7 +6852,14 @@ fn assemble_boolean(
     // every gate band's (1 + vol) term dwarfed that gap. Reject it (a valid
     // body, including the clean empty result, has mesh >= 0).
     let mesh_vol = body.mesh_volume();
-    let ok = ok && mesh_vol.is_finite() && mesh_vol >= -tol.max(1e-9);
+    let (ok, why) = if ok && !(mesh_vol.is_finite() && mesh_vol >= -tol.max(1e-9)) {
+        (
+            false,
+            "degenerate or self-inconsistent result (non-finite or negative mesh volume)",
+        )
+    } else {
+        (ok, why)
+    };
     // WATERTIGHTNESS net: a correct boolean result is a CLOSED oriented mesh
     // (net triangle area-vector ~ 0). A non-watertight result (cracked /
     // dropped-face / mis-stitched) slips the mass==mesh self-consistency gate
@@ -6835,7 +6878,14 @@ fn assemble_boolean(
     // both ways: `large_offset_sphere_intersection_never_silent_wrong` asserts
     // the 0.25 class still declines, and the soak's three-bucket oracle (WRONG=0)
     // catches any wrong that the looser net would admit.
-    let ok = ok && body.mesh_open_ratio() <= 5e-2;
+    let (ok, why) = if ok && body.mesh_open_ratio() > 5e-2 {
+        (
+            false,
+            "non-watertight result (mesh open_ratio > 5%)",
+        )
+    } else {
+        (ok, why)
+    };
     // DIRECT topological watertightness (dossier 77 Part 1): the net-area
     // net above is necessary but NOT sufficient -- an open sheet's opposite
     // walls can cancel to ~0 (seed 719: nine radial-1 boundary edges read
@@ -6846,30 +6896,38 @@ fn assemble_boolean(
         ));
     }
     if !ok {
-        // PROVENANCE SPLIT (harness component zero): "mass != mesh" is one
-        // downstream symptom with several upstream causes, and it was ~25% of
-        // all soak declines as a single opaque bucket. Keying the static
-        // message on the FIRST advisory fault splits the cluster for triage
-        // with no String plumbing (AssemblyFailed carries &'static str).
-        // Behavior is unchanged: every arm still declines.
-        return Err(BoolFault::AssemblyFailed(match faults.first() {
-            Some(BoolFault::Topo(_)) => {
-                "degenerate or self-inconsistent result (mass != mesh; imprint topo fault upstream)"
+        // WITNESS SPLIT (gate redesign audit) on top of the Add-335 advisory
+        // provenance. `why` names WHAT declined. For the CRACKED-mesh flux
+        // case the upstream advisory fault stays the discriminator (the crack
+        // usually IS a partial imprint's scar), so that arm keeps the Add-335
+        // strings. Attribution only; every path still declines.
+        let msg = if why.contains("CRACKED") {
+            match faults.first() {
+                Some(BoolFault::Topo(_)) => {
+                    "degenerate or self-inconsistent result (mass != mesh; imprint topo fault upstream)"
+                }
+                Some(BoolFault::IntersectionFailed(..)) => {
+                    "degenerate or self-inconsistent result (mass != mesh; SSI failure upstream)"
+                }
+                Some(BoolFault::Tangent(..)) | Some(BoolFault::Coincident(..)) => {
+                    "degenerate or self-inconsistent result (mass != mesh; tangent/coincident contact)"
+                }
+                Some(BoolFault::UnassemblableSeam(..)) => {
+                    "degenerate or self-inconsistent result (mass != mesh; unassembled seam upstream)"
+                }
+                Some(BoolFault::AssemblyFailed(_)) => {
+                    "degenerate or self-inconsistent result (mass != mesh; assembly fault upstream)"
+                }
+                None => {
+                    "degenerate or self-inconsistent result (mass != mesh; clean imprint, cracked mesh)"
+                }
             }
-            Some(BoolFault::IntersectionFailed(..)) => {
-                "degenerate or self-inconsistent result (mass != mesh; SSI failure upstream)"
-            }
-            Some(BoolFault::Tangent(..)) | Some(BoolFault::Coincident(..)) => {
-                "degenerate or self-inconsistent result (mass != mesh; tangent/coincident contact)"
-            }
-            Some(BoolFault::UnassemblableSeam(..)) => {
-                "degenerate or self-inconsistent result (mass != mesh; unassembled seam upstream)"
-            }
-            Some(BoolFault::AssemblyFailed(_)) => {
-                "degenerate or self-inconsistent result (mass != mesh; assembly fault upstream)"
-            }
-            None => "degenerate or self-inconsistent result (mass != mesh; clean imprint)",
-        }));
+        } else if why.is_empty() {
+            "degenerate or self-inconsistent result (mass != mesh)"
+        } else {
+            why
+        };
+        return Err(BoolFault::AssemblyFailed(msg));
     }
     // Drop advisory process-warnings, but ONLY on a body that INDEPENDENTLY
     // verifies as a correct watertight solid: validate() passes AND the analytic
