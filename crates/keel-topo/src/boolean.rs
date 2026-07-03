@@ -1126,9 +1126,83 @@ impl Body {
                 }
             }
         }
-        // Whole-surface NURBS face: a mid-parameter point.
+        // Whole-surface NURBS face: a mid-parameter point, VERIFIED against
+        // the trim loops. A face whose outer loop carries a concave bite (a
+        // partial-seam-clip notch cut out of a blend band) can have the
+        // domain centre inside the bite -- off the face -- and classify then
+        // drops the whole wall (unmatched coedge at stitch). When the centre
+        // fails the winding test, grid-search the deepest interior UV.
         let ((u0, u1), (v0, v1)) = nurbs.domain();
-        Some(nurbs.point(0.5 * (u0 + u1), 0.5 * (v0 + v1)))
+        let mut uv_loops: Vec<Vec<(f64, f64)>> = Vec::new();
+        for lp in self.faces.get(face).map(|f| f.loops.clone())? {
+            let Some(entry) = self.loops.get(lp).and_then(|l| l.fin) else {
+                continue;
+            };
+            let mut poly: Vec<(f64, f64)> = Vec::new();
+            let mut cur = entry;
+            loop {
+                for p in self.fin_curve_samples(cur, 12).unwrap_or_default() {
+                    let pr = keel_geom::project::project_point_surface_fast(nurbs, p);
+                    poly.push((pr.u, pr.v));
+                }
+                let Some(next) = self.fins.get(cur).map(|f| f.next) else {
+                    break;
+                };
+                cur = next;
+                if cur == entry {
+                    break;
+                }
+            }
+            if poly.len() >= 3 {
+                uv_loops.push(poly);
+            }
+        }
+        let c = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
+        let inside = |q: (f64, f64)| -> bool {
+            match uv_loops.first() {
+                Some(outer) => {
+                    winding_nonzero(outer, q)
+                        && uv_loops.iter().skip(1).all(|h| !winding_nonzero(h, q))
+                }
+                None => true,
+            }
+        };
+        if inside(c) {
+            return Some(nurbs.point(c.0, c.1));
+        }
+        // Grid over the OUTER loop's UV bbox (the trimmed patch may be a
+        // subregion of the full domain), maximizing clearance to all loops.
+        let outer = uv_loops.first()?;
+        let (mut gu0, mut gu1, mut gv0, mut gv1) =
+            (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+        for &(u, v) in outer {
+            gu0 = gu0.min(u);
+            gu1 = gu1.max(u);
+            gv0 = gv0.min(v);
+            gv1 = gv1.max(v);
+        }
+        const N: usize = 24;
+        let mut best: Option<((f64, f64), f64)> = None;
+        for i in 1..N {
+            let u = gu0 + (gu1 - gu0) * (i as f64 / N as f64);
+            for j in 1..N {
+                let v = gv0 + (gv1 - gv0) * (j as f64 / N as f64);
+                if !inside((u, v)) {
+                    continue;
+                }
+                let d = uv_loops
+                    .iter()
+                    .map(|poly| dist_to_polyline(poly, (u, v)))
+                    .fold(f64::INFINITY, f64::min);
+                if best.is_none_or(|(_, bd)| d > bd) {
+                    best = Some(((u, v), d));
+                }
+            }
+        }
+        if let Some(((u, v), _)) = best {
+            return Some(nurbs.point(u, v));
+        }
+        Some(nurbs.point(c.0, c.1))
     }
 
     /// Interior point of a cylindrical lateral fragment: a point on the
@@ -1312,15 +1386,39 @@ impl Body {
                 let w = d - ez * d.dot(ez);
                 (w.dot(ey).atan2(w.dot(ex)), d.dot(ez))
             };
-            let mut th_lo = f64::INFINITY;
-            let mut th_hi = f64::NEG_INFINITY;
-            let mut wh_lo = f64::INFINITY;
-            let mut wh_hi = f64::NEG_INFINITY;
+            let mut poly: Vec<(f64, f64)> = Vec::new();
             let mut prev = f64::NAN;
             let mut cur = entry;
-            let mut count = 0u32;
             while let Some(fin) = self.fins.get(cur) {
-                for p in self.fin_curve_samples(cur, 16).unwrap_or_default() {
+                // A circle/ellipse edge with NO recorded arc_sweep samples its
+                // FULL carrier in fin_curve_samples (the seam-wrap direction is
+                // ambiguous from endpoints alone), which walks the theta unwrap
+                // a whole spurious turn and defeats the span guard below (a
+                // fillet band's rim arcs). Its interior is theta-monotone, so
+                // the start vertex alone keeps the polygon faithful (the next
+                // fin contributes this fin's endpoint).
+                let unswept_conic = self
+                    .edges
+                    .get(fin.edge)
+                    .map(|e| {
+                        e.arc_sweep.is_none()
+                            && e.bounds.0 != e.bounds.1
+                            && matches!(
+                                e.curve.and_then(|(ck, _)| self.curves.get(ck)),
+                                Some(keel_geom::curve::Curve3::Circle(_))
+                                    | Some(keel_geom::curve::Curve3::Ellipse(_))
+                            )
+                    })
+                    .unwrap_or(false);
+                let samples = if unswept_conic {
+                    self.fin_start_vertex(cur)
+                        .and_then(|v| self.vertices.get(v))
+                        .map(|v| vec![v.point])
+                        .unwrap_or_default()
+                } else {
+                    self.fin_curve_samples(cur, 16).unwrap_or_default()
+                };
+                for p in samples {
                     let (mut th, h) = angle_h(p);
                     if !prev.is_nan() {
                         while th - prev > PI {
@@ -1331,19 +1429,48 @@ impl Body {
                         }
                     }
                     prev = th;
-                    th_lo = th_lo.min(th);
-                    th_hi = th_hi.max(th);
-                    wh_lo = wh_lo.min(h);
-                    wh_hi = wh_hi.max(h);
-                    count += 1;
+                    poly.push((th, h));
                 }
                 cur = fin.next;
                 if cur == entry {
                     break;
                 }
             }
-            if count >= 3 && th_hi - th_lo < TAU - 0.1 {
-                return Some(to_pt(0.5 * (th_lo + th_hi), 0.5 * (wh_lo + wh_hi)));
+            let th_lo = poly.iter().map(|q| q.0).fold(f64::INFINITY, f64::min);
+            let th_hi = poly.iter().map(|q| q.0).fold(f64::NEG_INFINITY, f64::max);
+            let wh_lo = poly.iter().map(|q| q.1).fold(f64::INFINITY, f64::min);
+            let wh_hi = poly.iter().map(|q| q.1).fold(f64::NEG_INFINITY, f64::max);
+            if poly.len() >= 3 && th_hi - th_lo < TAU - 0.1 {
+                let c = (0.5 * (th_lo + th_hi), 0.5 * (wh_lo + wh_hi));
+                // The bbox centre is interior only for a convex-ish window.
+                // A CONCAVE outer loop (a band with a notch bite -- the
+                // partial-seam clip's keep piece) can put the centre inside
+                // the bite, off the face, so classify then drops the whole
+                // wall. Verify with the loop winding; on failure grid-search
+                // the deepest interior point (the planar-grid mirror).
+                if winding_nonzero(&poly, c) {
+                    return Some(to_pt(c.0, c.1));
+                }
+                let scaled: Vec<(f64, f64)> = poly.iter().map(|q| (q.0 * r, q.1)).collect();
+                const N: usize = 24;
+                let mut best: Option<((f64, f64), f64)> = None;
+                for i in 1..N {
+                    let th = th_lo + (th_hi - th_lo) * (i as f64 / N as f64);
+                    for j in 1..N {
+                        let h = wh_lo + (wh_hi - wh_lo) * (j as f64 / N as f64);
+                        if !winding_nonzero(&poly, (th, h)) {
+                            continue;
+                        }
+                        let d = dist_to_polyline(&scaled, (th * r, h));
+                        if best.is_none_or(|(_, bd)| d > bd) {
+                            best = Some(((th, h), d));
+                        }
+                    }
+                }
+                if let Some(((th, h), _)) = best {
+                    return Some(to_pt(th, h));
+                }
+                return Some(to_pt(c.0, c.1));
             }
         }
         Some(to_pt(amid, hmid))
@@ -8339,12 +8466,27 @@ impl Body {
     /// are added as spurs (mev), then the face is split (split_face)
     /// from the last interior point to the boundary end. Returns the
     /// edges created along the chain.
+    ///
+    /// `legs[i]`, when present, is the TRUE seam geometry of the leg
+    /// `chain[i] -> chain[i+1]`, oriented start-to-end; it is attached to
+    /// the leg's edge instead of the straight chord. Straight seams on
+    /// planar faces (every leg None) keep the exact chord behavior; a
+    /// clipped SSI arc on a curved face (the partial-seam clip) needs its
+    /// real arc or the split faces carry off-surface boundaries (mass !=
+    /// mesh, chord-midpoint classification) and the stitch mispairs.
     fn imprint_open_chain(
         &mut self,
         face: FaceKey,
         chain: &[keel_math::vec::Vec3],
+        legs: &[Option<keel_geom::curve::Curve3>],
         tol: f64,
     ) -> Result<Vec<crate::entity::EdgeKey>, TopoError> {
+        let leg_curve = |i: usize,
+                         p0: keel_math::vec::Vec3,
+                         p1: keel_math::vec::Vec3|
+         -> Option<keel_geom::curve::Curve3> {
+            legs.get(i).cloned().flatten().or_else(|| seg_curve(p0, p1))
+        };
         use crate::euler::MevSite;
         let etol = tol.max(1e-7);
         if chain.len() < 2 {
@@ -8429,7 +8571,7 @@ impl Body {
         let mut edges = Vec::new();
         let mut tip = chain[0];
         // Build spurs through the interior vertices.
-        for &c in &chain[1..last] {
+        for (li, &c) in chain[1..last].iter().enumerate() {
             let fin = self
                 .loop_fin_ending_at_point(face, tip, etol)
                 .ok_or(TopoError::Precondition("spur start vertex lost"))?;
@@ -8437,7 +8579,7 @@ impl Body {
                 let _prof = crate::profile::Scope::new(&crate::profile::IMPRINT_MEV_NS);
                 self.mev(MevSite::AfterFin(fin), c)?
             };
-            if let Some(curve) = seg_curve(tip, c) {
+            if let Some(curve) = leg_curve(li, tip, c) {
                 let _prof = crate::profile::Scope::new(&crate::profile::IMPRINT_SEAMGEO_NS);
                 self.attach_seam_geometry(m.edge, face, &curve, tol);
             }
@@ -8460,7 +8602,7 @@ impl Body {
         {
             nf.surface = Some(surf);
         }
-        if let Some(curve) = seg_curve(tip, chain[last]) {
+        if let Some(curve) = leg_curve(last - 1, tip, chain[last]) {
             self.attach_seam_geometry(out.edge, face, &curve, tol);
         }
         self.debug_validate();
@@ -9022,7 +9164,33 @@ fn imprint_operand(
             if let Some(chain) = assemble_open_chain(&eps, etol) {
                 let _prof = crate::profile::Scope::new(&crate::profile::IMPRINT_OPS_NS);
                 crate::profile::count(&crate::profile::IMPRINT_OPS_CALLS);
-                match working.imprint_open_chain(target, &chain, tol) {
+                // True leg geometry: for each chain leg, find the component
+                // seam with matching endpoints and orient it start-to-end
+                // (reversing when matched backward). Only genuinely curved
+                // NURBS legs attach (the partial-seam clip's arcs); straight
+                // legs keep the exact-chord fast path.
+                let legs: Vec<Option<keel_geom::curve::Curve3>> = chain
+                    .windows(2)
+                    .map(|w| {
+                        comp.iter().find_map(|&i| {
+                            let keel_geom::curve::Curve3::Nurbs(n) = &seams[i].curve else {
+                                return None;
+                            };
+                            if n.degree() <= 1 {
+                                return None;
+                            }
+                            let (q0, q1) = curve_endpoints(&seams[i].curve);
+                            if (q0 - w[0]).norm() <= etol && (q1 - w[1]).norm() <= etol {
+                                Some(keel_geom::curve::Curve3::Nurbs(n.clone()))
+                            } else if (q1 - w[0]).norm() <= etol && (q0 - w[1]).norm() <= etol {
+                                n.reversed().ok().map(keel_geom::curve::Curve3::Nurbs)
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                    .collect();
+                match working.imprint_open_chain(target, &chain, &legs, tol) {
                     Ok(es) => seam_edges.extend(es),
                     Err(e) => faults.push(BoolFault::Topo(e)),
                 }
@@ -9114,6 +9282,278 @@ fn recovered_analytics(body: &Body, tol: f64) -> Vec<(FaceKey, Surface3)> {
         }
     }
     out
+}
+
+/// Exact (un-inflated) membership tester of a surface point against a
+/// face's trimmed extent, for the partial-seam clip. Returns None when the
+/// face carries no usable trim description (the clip then declines as
+/// before). The tested boundary is the TRUE trim boundary wherever the
+/// loop data is exact (straight planar polygons, rim circles of a
+/// cylinder/cone band); the bisection in `clip_partial_seam` converges on
+/// it, so the arc endpoints computed for DIFFERENT face pairs meeting at
+/// one shared operand edge agree to refinement precision -- the dossier-65
+/// shared-node requirement (one crossing, one point, every consumer).
+fn face_trim_tester(
+    body: &Body,
+    face: FaceKey,
+) -> Option<Box<dyn Fn(keel_math::vec::Vec3) -> bool>> {
+    use keel_math::vec::Vec3;
+    let tau = core::f64::consts::TAU;
+    match body.face_surface3(face) {
+        Some(Surface3::Cylinder(_)) | Some(Surface3::Cone(_)) => {
+            let frame = match body.face_surface3(face) {
+                Some(Surface3::Cylinder(c)) => c.frame,
+                Some(Surface3::Cone(c)) => c.frame,
+                _ => unreachable!(),
+            };
+            let heights = body.cyl_circle_heights(face, frame.origin, frame.z);
+            if heights.len() < 2 {
+                return None;
+            }
+            let hlo = heights.iter().cloned().fold(f64::INFINITY, f64::min);
+            let hhi = heights.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            let (a0, a1) = body.cyl_angular_span(face, frame.origin, frame.x, frame.y, frame.z);
+            let full_ring = (a1 - a0) >= tau - 1e-9;
+            let (origin, ex, ey, ez) = (frame.origin, frame.x, frame.y, frame.z);
+            Some(Box::new(move |p: Vec3| {
+                let d = p - origin;
+                let h = d.dot(ez);
+                let h_ok = h >= hlo && h <= hhi;
+                let ang_ok = full_ring || {
+                    let ang = d.dot(ey).atan2(d.dot(ex));
+                    (ang - a0).rem_euclid(tau) <= a1 - a0
+                };
+                h_ok && ang_ok
+            }))
+        }
+        Some(Surface3::Plane(pl)) => {
+            // Outer straight polygon only: exact edges the bisection can
+            // converge on. A circular-rim cap (< 3 loop vertices) has only a
+            // chordal approximation of its trim -- the clipped endpoints
+            // would land off the true rim by the sagitta, so decline it.
+            let poly3 = body.face_outer_loop_points(face);
+            if poly3.len() < 3 {
+                return None;
+            }
+            let fr = pl.frame;
+            let poly2: Vec<(f64, f64)> = poly3
+                .iter()
+                .map(|q| {
+                    let w = *q - fr.origin;
+                    (w.dot(fr.x), w.dot(fr.y))
+                })
+                .collect();
+            let (origin, fx, fy) = (fr.origin, fr.x, fr.y);
+            Some(Box::new(move |p: Vec3| {
+                let w = p - origin;
+                winding_nonzero(&poly2, (w.dot(fx), w.dot(fy)))
+            }))
+        }
+        _ => None,
+    }
+}
+
+/// Extract the sub-curve of a NURBS over `[u0, u1]` of its domain.
+fn nurbs_subcurve(
+    n: &keel_geom::nurbs_curve::NurbsCurve,
+    u0: f64,
+    u1: f64,
+) -> Option<keel_geom::nurbs_curve::NurbsCurve> {
+    let (d0, d1) = n.domain();
+    let eps = (d1 - d0).abs() * 1e-9;
+    let mut cur = n.clone();
+    if u0 > d0 + eps {
+        cur = cur.split(u0).ok()?.1;
+    }
+    if u1 < d1 - eps {
+        cur = cur.split(u1).ok()?.0;
+    }
+    Some(cur)
+}
+
+/// Clip a `Partial`-overlap SSI curve to the INTERSECTION of both faces'
+/// trimmed extents (dossier 73: on a compound operand the body-level seam
+/// WALKS across face boundaries, so the true seam of THIS face pair is the
+/// on-trim sub-arc; the continuation is emitted by the neighbor face's own
+/// pair and the per-face chain assembly joins them at the shared crossing).
+/// Returns the clipped open sub-arcs, or None when either face has no
+/// usable trim tester or nothing survives -- the caller then declines
+/// exactly as before. WRONG-safe: a mis-clipped arc fails the imprint
+/// (open chain endpoints off the boundary) or the final mass==mesh +
+/// watertight gate; it never ships silently.
+fn clip_partial_seam(
+    a: &Body,
+    fa: FaceKey,
+    b: &Body,
+    fb: FaceKey,
+    curve: &keel_geom::curve::Curve3,
+    closed: bool,
+    tol: f64,
+) -> Option<Vec<keel_geom::curve::Curve3>> {
+    use keel_geom::curve::Curve3;
+    let ta = face_trim_tester(a, fa)?;
+    let tb = face_trim_tester(b, fb)?;
+    let inside = move |p: keel_math::vec::Vec3| ta(p) && tb(p);
+    let tau = core::f64::consts::TAU;
+    // Uniform parameter s in [0, 1] over the curve (wrapping when closed).
+    let eval: Box<dyn Fn(f64) -> keel_math::vec::Vec3> = {
+        let wrap = move |s: f64| {
+            if closed {
+                s.rem_euclid(1.0)
+            } else {
+                s.clamp(0.0, 1.0)
+            }
+        };
+        match curve {
+            Curve3::Circle(c) => {
+                let c = c.clone();
+                Box::new(move |s: f64| c.point(tau * wrap(s)))
+            }
+            Curve3::Ellipse(e) => {
+                let e = e.clone();
+                Box::new(move |s: f64| e.point(tau * wrap(s)))
+            }
+            Curve3::Nurbs(n) => {
+                let n = n.clone();
+                let (d0, d1) = n.domain();
+                Box::new(move |s: f64| n.point(d0 + wrap(s) * (d1 - d0)))
+            }
+            _ => return None,
+        }
+    };
+    let nseg = 192usize;
+    let cls: Vec<bool> = (0..=nseg)
+        .map(|k| inside(eval(k as f64 / nseg as f64)))
+        .collect();
+    // Refine each inside<->outside flip by bisection: the crossing converges
+    // on the exact trim boundary, so the same geometric crossing computed by
+    // two face pairs lands at one point (shared-node by construction).
+    let refine = |mut lo: f64, mut hi: f64| -> f64 {
+        let lo_in = inside(eval(lo));
+        for _ in 0..48 {
+            let mid = 0.5 * (lo + hi);
+            if inside(eval(mid)) == lo_in {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    };
+    let mut crossings: Vec<(f64, bool)> = Vec::new(); // (s, entering)
+    for k in 0..nseg {
+        if cls[k] != cls[k + 1] {
+            let s = refine(k as f64 / nseg as f64, (k + 1) as f64 / nseg as f64);
+            crossings.push((s, cls[k + 1]));
+        }
+    }
+    if crossings.is_empty() {
+        return None; // no usable transition (all-off, or sampling missed it)
+    }
+    // Assemble the inside intervals (s0, s1); s1 < s0 marks a closed-curve
+    // wrap through s = 0.
+    let mut ivals: Vec<(f64, f64)> = Vec::new();
+    if closed {
+        if !crossings[0].1 {
+            crossings.rotate_left(1);
+        }
+        if crossings.len() % 2 != 0 {
+            return None; // tangency-grade sampling inconsistency: decline
+        }
+        for pair in crossings.chunks(2) {
+            let (s0, e0) = pair[0];
+            let (s1, e1) = pair[1];
+            if !e0 || e1 {
+                return None;
+            }
+            ivals.push((s0, s1));
+        }
+    } else {
+        let mut cur = if cls[0] { Some(0.0) } else { None };
+        for &(s, entering) in &crossings {
+            match (cur, entering) {
+                (None, true) => cur = Some(s),
+                (Some(s0), false) => {
+                    ivals.push((s0, s));
+                    cur = None;
+                }
+                _ => return None,
+            }
+        }
+        if let Some(s0) = cur {
+            ivals.push((s0, 1.0));
+        }
+    }
+    let min_len = tol.max(1e-7) * 10.0;
+    let mut out: Vec<Curve3> = Vec::new();
+    for &(s0, s1) in &ivals {
+        let span = if closed {
+            (s1 - s0).rem_euclid(1.0)
+        } else {
+            s1 - s0
+        };
+        if span <= 1e-6 || span >= 1.0 - 1e-6 {
+            continue;
+        }
+        let mut len = 0.0;
+        let mut prev = eval(s0);
+        for k in 1..=8 {
+            let p = eval(s0 + span * k as f64 / 8.0);
+            len += (p - prev).norm();
+            prev = p;
+        }
+        if len < min_len {
+            continue;
+        }
+        match curve {
+            Curve3::Circle(ci) => {
+                let start = tau * s0;
+                let xr = ci.x_axis * start.cos() + ci.y_axis * start.sin();
+                let yr = ci.x_axis * (-start.sin()) + ci.y_axis * start.cos();
+                if let Ok(arc) = keel_geom::nurbs_curve::NurbsCurve::circular_arc(
+                    ci.center,
+                    xr,
+                    yr,
+                    ci.radius,
+                    tau * span,
+                ) {
+                    out.push(Curve3::Nurbs(arc));
+                }
+            }
+            Curve3::Ellipse(el) => {
+                if let Ok(arc) = keel_geom::nurbs_curve::NurbsCurve::elliptic_arc(
+                    el.center,
+                    el.x_axis,
+                    el.y_axis,
+                    el.a,
+                    el.b,
+                    tau * s0,
+                    tau * span,
+                ) {
+                    out.push(Curve3::Nurbs(arc));
+                }
+            }
+            Curve3::Nurbs(nc) => {
+                let (d0, d1) = nc.domain();
+                let u = |s: f64| d0 + s * (d1 - d0);
+                let pieces: &[(f64, f64)] = if closed && s1 < s0 {
+                    &[(s0, 1.0), (0.0, s1)]
+                } else {
+                    &[(s0, s1)]
+                };
+                for &(q0, q1) in pieces {
+                    if q1 - q0 <= 1e-9 {
+                        continue;
+                    }
+                    if let Some(sub) = nurbs_subcurve(nc, u(q0), u(q1)) {
+                        out.push(Curve3::Nurbs(sub));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
 }
 
 /// Compute the surface-surface intersection ([`SeamCurve`]s) between the
@@ -9456,7 +9896,21 @@ pub fn seam_curves(a: &Body, b: &Body, tol: f64) -> (Vec<SeamCurve>, Vec<BoolFau
                                     }
                                     let t0 = lp0.max(lc0);
                                     let t1 = lp1.min(lc1);
-                                    if lc1 > lc0 && t1 - t0 > tol {
+                                    // ANGULAR containment: a plane parallel to the
+                                    // axis meets the full cylinder in TWO rulings;
+                                    // on a partial band (a fillet blend) only one
+                                    // is on the trimmed face and the other is a
+                                    // phantom on the far side. The axial clip
+                                    // cannot see this -- test the segment midpoint
+                                    // against the curved face's trim (previously
+                                    // masked: these pairs declined at the Partial
+                                    // seam guard before the phantom could imprint).
+                                    let mid_on_trim = || {
+                                        let mid = line.point(0.5 * (t0 + t1));
+                                        let (cb, cf) = if is_plane(&ga) { (b, fb) } else { (a, fa) };
+                                        face_trim_tester(cb, cf).is_none_or(|t| t(mid))
+                                    };
+                                    if lc1 > lc0 && t1 - t0 > tol && mid_on_trim() {
                                         let p0 = line.point(t0);
                                         let p1 = line.point(t1);
                                         if let Ok(seg) = keel_geom::nurbs_curve::NurbsCurve::new(
@@ -9516,6 +9970,30 @@ pub fn seam_curves(a: &Body, b: &Body, tol: f64) -> (Vec<SeamCurve>, Vec<BoolFau
                                 continue;
                             }
                             _ => {
+                                // Partial overlap: the seam crosses a trimmed-face
+                                // boundary (the compound-operand walk, dossier 73).
+                                // Clip the curve to the joint on-trim region and
+                                // emit the sub-arcs; the neighbor face pairs emit
+                                // the continuation and the per-face chain assembly
+                                // joins them at the shared bisection-refined
+                                // crossing (dossier 65's one-crossing-one-point).
+                                // An unclippable configuration declines as before.
+                                if let Some(arcs) =
+                                    clip_partial_seam(a, fa, b, fb, &c.curve, c.closed, tol)
+                                {
+                                    for arc in arcs {
+                                        seams.push(SeamCurve {
+                                            face_a: fa,
+                                            face_b: fb,
+                                            curve: arc,
+                                            closed: false,
+                                            tol: c.tol_achieved,
+                                            on_boundary_a: on_a,
+                                            on_boundary_b: on_b,
+                                        });
+                                    }
+                                    continue;
+                                }
                                 faults.push(BoolFault::UnassemblableSeam(id_a, id_b));
                                 continue;
                             }

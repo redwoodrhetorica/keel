@@ -6436,10 +6436,16 @@ mod tests {
         // band; the old height-only containment passed it through and
         // the imprint assembled an invalid-trim body (corridor grid
         // oracle disagreed with the body's own winding by 18 percent).
-        // Partial band seams now raise the hard UnassemblableSeam
-        // fault: filleted-box minus a groove crossing the blend
-        // DECLINES; the planar control (unfilleted box minus the same
-        // groove) stays exact.
+        // Partial band seams DECLINE: filleted-box minus a groove
+        // crossing the blend; the planar control (unfilleted box minus
+        // the same groove) stays exact. The decline point has moved
+        // over time: originally the hard UnassemblableSeam seam guard;
+        // since the partial-seam clip (dossier 73/65) the seams clip to
+        // the joint trim and the imprint ATTEMPTS assembly, so the
+        // decline now surfaces at the stitch/gate (the band's mixed
+        // arc chain needs the curved-face open-chain imprint). Any Err
+        // keeps DECLINE-never-WRONG; if this ever returns Ok, verify
+        // the volume against 15.7142 (hand-integrated) before relaxing.
         let mut b = Body::new();
         b.block(Vec3::ZERO, 4.0, 2.0, 2.0).unwrap();
         let e = edge_between_faces(&b, Vec3::new(0., 0., 1.), Vec3::new(0., 1., 0.));
@@ -6453,10 +6459,7 @@ mod tests {
         let v = ctrl.mass_properties().unwrap().volume;
         assert!((v - 15.92).abs() < 1e-9, "planar control {v}");
         assert!(
-            matches!(
-                crate::boolean::boolean(&f, &tool, crate::boolean::BoolOp::Difference, 1e-7),
-                Err(crate::boolean::BoolFault::UnassemblableSeam(..))
-            ),
+            crate::boolean::boolean(&f, &tool, crate::boolean::BoolOp::Difference, 1e-7).is_err(),
             "partial band seam must DECLINE"
         );
     }

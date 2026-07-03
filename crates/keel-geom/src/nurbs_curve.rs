@@ -350,6 +350,16 @@ impl NurbsCurve {
         Self::circular_arc(center, x_axis, y_axis, radius, core::f64::consts::TAU)
     }
 
+    /// The same curve traversed in the opposite sense: control points
+    /// reversed, knots reflected about the domain. Geometry unchanged;
+    /// `reversed().point(a + b - u) == point(u)`.
+    pub fn reversed(&self) -> Result<Self, GeomError> {
+        let (a, b) = self.kv.domain();
+        let nk: Vec<f64> = self.kv.knots().iter().rev().map(|&k| a + b - k).collect();
+        let nc: Vec<Vec4> = self.ctrl.iter().rev().copied().collect();
+        Self::from_homogeneous(KnotVector::new(self.kv.degree(), nk)?, nc)
+    }
+
     /// Boehm single knot insertion (A5.1 on homogeneous points).
     /// Geometry is unchanged; representation gains one control point.
     pub fn insert_knot(&self, u: f64) -> Result<Self, GeomError> {
