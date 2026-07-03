@@ -6436,16 +6436,14 @@ mod tests {
         // band; the old height-only containment passed it through and
         // the imprint assembled an invalid-trim body (corridor grid
         // oracle disagreed with the body's own winding by 18 percent).
-        // Partial band seams DECLINE: filleted-box minus a groove
-        // crossing the blend; the planar control (unfilleted box minus
-        // the same groove) stays exact. The decline point has moved
-        // over time: originally the hard UnassemblableSeam seam guard;
-        // since the partial-seam clip (dossier 73/65) the seams clip to
-        // the joint trim and the imprint ATTEMPTS assembly, so the
-        // decline now surfaces at the stitch/gate (the band's mixed
-        // arc chain needs the curved-face open-chain imprint). Any Err
-        // keeps DECLINE-never-WRONG; if this ever returns Ok, verify
-        // the volume against 15.7142 (hand-integrated) before relaxing.
+        // Filleted-box minus a groove crossing the blend band -- the
+        // class's full history: originally a hard UnassemblableSeam
+        // guard decline; the partial-seam clip (dossiers 73/65) made it
+        // imprint and assemble with EXACT mass; the unrolled-earcut
+        // band tessellation then closed the mass==mesh gap. It now
+        // ASSEMBLES to the hand-integrated truth 15.714216 (box 16
+        // minus fillet wedge 0.214602 minus groove-in-filleted-body
+        // 0.0711816). The planar control stays exact at 15.92.
         let mut b = Body::new();
         b.block(Vec3::ZERO, 4.0, 2.0, 2.0).unwrap();
         let e = edge_between_faces(&b, Vec3::new(0., 0., 1.), Vec3::new(0., 1., 0.));
@@ -6458,9 +6456,13 @@ mod tests {
             .body;
         let v = ctrl.mass_properties().unwrap().volume;
         assert!((v - 15.92).abs() < 1e-9, "planar control {v}");
+        let cut = crate::boolean::boolean(&f, &tool, crate::boolean::BoolOp::Difference, 1e-7)
+            .expect("groove across the blend band must assemble")
+            .body;
+        let v = cut.mass_properties().unwrap().volume;
         assert!(
-            crate::boolean::boolean(&f, &tool, crate::boolean::BoolOp::Difference, 1e-7).is_err(),
-            "partial band seam must DECLINE"
+            (v - 15.714216).abs() < 1e-4,
+            "groove-across-band volume {v} != 15.714216"
         );
     }
 

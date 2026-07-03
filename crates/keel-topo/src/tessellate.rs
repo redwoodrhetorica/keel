@@ -79,6 +79,25 @@ impl Body {
     }
 
     fn tessellate_face_opt(&self, face: FaceKey, tol: Option<f64>) -> Vec<[Vec3; 3]> {
+        // Re-entrancy guard: boundary-conforming face tessellation samples its
+        // edges via edge_polyline_opt, whose arc disambiguation
+        // (true_arc_span) tessellates the edge's INCIDENT faces -- including,
+        // possibly, the face already being tessellated. The re-entrant call
+        // returns empty (true_arc_span treats that as no-info and the OTHER
+        // incident face still disambiguates), breaking the recursion.
+        thread_local! {
+            static IN_PROGRESS: std::cell::RefCell<std::collections::HashSet<FaceKey>> =
+                std::cell::RefCell::new(std::collections::HashSet::new());
+        }
+        if !IN_PROGRESS.with(|s| s.borrow_mut().insert(face)) {
+            return Vec::new();
+        }
+        let out = self.tessellate_face_dispatch(face, tol);
+        IN_PROGRESS.with(|s| s.borrow_mut().remove(&face));
+        out
+    }
+
+    fn tessellate_face_dispatch(&self, face: FaceKey, tol: Option<f64>) -> Vec<[Vec3; 3]> {
         let Some((sk, sense)) = self.faces.get(face).and_then(|f| f.surface) else {
             return Vec::new();
         };
@@ -979,11 +998,14 @@ impl Body {
             }
             found
         };
-        let (plo, phi_hi) = if nurbs_trimmed {
-            (0.0, core::f64::consts::TAU)
-        } else {
-            self.cyl_angular_span(face, origin, ex, ey, ez)
-        };
+        // A NURBS-trimmed face still meshes only its OWN angular span: the
+        // span derives from boundary samples (NURBS ovals included), so it
+        // always covers the trim, and the even-odd centroid clip below then
+        // only has to cull the bite -- not three quarters of a phantom ring.
+        // Forcing the full ring here made a QUARTER band with a clipped-seam
+        // notch mesh the whole cylinder (tess 12.9 / mesh 16.5 against an
+        // exact mass 15.714: the notched-fillet-band decline class).
+        let (plo, phi_hi) = self.cyl_angular_span(face, origin, ex, ey, ez);
         // A pure WINDOW-DISC cap (single all-NURBS seam loop, no circle rim):
         // fan it to the loop's shared edge samples (watertight with the partner
         // cap) instead of the jagged even-odd grid. Bands/rests keep the grid.
@@ -1019,6 +1041,19 @@ impl Body {
         // one.
         if nurbs_trimmed
             && let Some(tris) = self.tessellate_lateral_band(face, cyl, sense)
+        {
+            return tris;
+        }
+        // NON-WRAPPING NURBS-trimmed patch (a fillet band bitten by a
+        // clipped-seam notch): the cylinder is DEVELOPABLE, so unroll the
+        // conforming loop polylines to (theta*r, h), ear-clip there, and
+        // refine by midpoint subdivision with interior vertices re-projected
+        // onto the surface while boundary midpoints stay on the shared 3D
+        // chords -- watertight with every neighbor by construction, where the
+        // even-odd grid left a staircase crack along the bite.
+        if nurbs_trimmed
+            && (phi_hi - plo) < core::f64::consts::TAU - 1e-6
+            && let Some(tris) = self.tessellate_cylinder_unrolled(face, cyl, sense, tol)
         {
             return tris;
         }
@@ -1954,6 +1989,170 @@ impl Body {
     /// be placed (the caller falls back to the signed-fan path). Takes the
     /// already-built loop polygons so both the GWN planar path (`loop_polygon`)
     /// and the conforming worker path (`loop_polygon_conforming`) can share it.
+    /// Unroll-and-earcut tessellation of a NON-WRAPPING trimmed cylinder
+    /// patch. Loops come from the SHARED per-edge polylines
+    /// (loop_polygon_conforming), so the boundary meshes to the identical
+    /// chords as every neighbor. Uniform 4-way midpoint subdivision then
+    /// restores interior surface fidelity: interior midpoints re-project to
+    /// the cylinder; midpoints of BOUNDARY edges stay on the 3D chord (the
+    /// neighbor's edge), preserving watertightness. Returns None when the
+    /// structure is absent (caller keeps the even-odd grid).
+    fn tessellate_cylinder_unrolled(
+        &self,
+        face: FaceKey,
+        cyl: &keel_geom::surface::Cylinder3,
+        sense: bool,
+        tol: Option<f64>,
+    ) -> Option<Vec<[Vec3; 3]>> {
+        use core::f64::consts::{PI, TAU};
+        let (origin, ex, ey, ez, r) = (
+            cyl.frame.origin,
+            cyl.frame.x,
+            cyl.frame.y,
+            cyl.frame.z,
+            cyl.radius,
+        );
+        let loops = self.faces.get(face).map(|f| f.loops.clone())?;
+        // Unroll each loop: u = unwrapped theta * r, v = axial height. The
+        // pair (uv embedded at z=0, original 3D point) rides together.
+        let mut polys: Vec<Vec<(Vec3, Vec3)>> = Vec::new();
+        for lk in &loops {
+            let pts = self.loop_polygon_conforming(*lk, tol);
+            if pts.len() < 3 {
+                return None;
+            }
+            let mut prev = f64::NAN;
+            let mut poly = Vec::with_capacity(pts.len());
+            for p in pts {
+                let d = p - origin;
+                let h = d.dot(ez);
+                let w = d - ez * h;
+                let mut th = w.dot(ey).atan2(w.dot(ex));
+                if !prev.is_nan() {
+                    while th - prev > PI {
+                        th -= TAU;
+                    }
+                    while th - prev < -PI {
+                        th += TAU;
+                    }
+                }
+                prev = th;
+                poly.push((Vec3::new(th * r, h, 0.0), p));
+            }
+            let span = poly.iter().map(|q| q.0.x).fold(f64::NEG_INFINITY, f64::max)
+                - poly.iter().map(|q| q.0.x).fold(f64::INFINITY, f64::min);
+            if span >= (TAU - 1e-6) * r {
+                return None; // wrapped after all: not this path's shape
+            }
+            polys.push(poly);
+        }
+        // Outer = largest |area| in UV; the rest are rings.
+        let area2 = |poly: &[(Vec3, Vec3)]| -> f64 {
+            let n = poly.len();
+            (0..n)
+                .map(|i| {
+                    let a = poly[i].0;
+                    let b = poly[(i + 1) % n].0;
+                    a.x * b.y - a.y * b.x
+                })
+                .sum::<f64>()
+                .abs()
+        };
+        polys.sort_by(|a, b| area2(b).total_cmp(&area2(a)));
+        // uv -> 3D lookup for mapping earcut output back, and the boundary
+        // edge set (consecutive polygon pairs) for the subdivision rule.
+        let key = |q: Vec3| -> (i64, i64) { ((q.x * 1e9).round() as i64, (q.y * 1e9).round() as i64) };
+        let mut back: std::collections::HashMap<(i64, i64), Vec3> = Default::default();
+        let mut bedge: std::collections::HashSet<((i64, i64), (i64, i64))> = Default::default();
+        for poly in &polys {
+            let n = poly.len();
+            for i in 0..n {
+                back.insert(key(poly[i].0), poly[i].1);
+                let (a, b) = (key(poly[i].0), key(poly[(i + 1) % n].0));
+                bedge.insert((a, b));
+                bedge.insert((b, a));
+            }
+        }
+        let outer_uv: Vec<Vec3> = polys.first()?.iter().map(|q| q.0).collect();
+        let rings_uv: Vec<Vec<Vec3>> = polys[1..]
+            .iter()
+            .map(|p| p.iter().map(|q| q.0).collect())
+            .collect();
+        let flat = Self::triangulate_holed(outer_uv, rings_uv, Vec3::new(0., 0., 1.), Vec3::new(0., 0., 1.))?;
+        // Surface point from UV; boundary midpoints lerp the 3D chord instead.
+        let on_surf = |uv: Vec3| -> Vec3 {
+            let th = uv.x / r;
+            origin + (ex * th.cos() + ey * th.sin()) * r + ez * uv.y
+        };
+        let p3_of = |uv: Vec3, back: &std::collections::HashMap<(i64, i64), Vec3>| -> Vec3 {
+            back.get(&key(uv)).copied().unwrap_or_else(|| on_surf(uv))
+        };
+        // Uniform 4-way midpoint subdivision until each triangle's angular
+        // extent is fine enough for the volume gates (~7.5 degrees).
+        let mut tris: Vec<[(Vec3, Vec3); 3]> = flat
+            .iter()
+            .map(|t| {
+                [
+                    (t[0], p3_of(t[0], &back)),
+                    (t[1], p3_of(t[1], &back)),
+                    (t[2], p3_of(t[2], &back)),
+                ]
+            })
+            .collect();
+        let target = r * (TAU / 48.0);
+        for _ in 0..5 {
+            let coarse = tris.iter().any(|t| {
+                let du = |a: Vec3, b: Vec3| (a.x - b.x).abs();
+                du(t[0].0, t[1].0).max(du(t[1].0, t[2].0)).max(du(t[2].0, t[0].0)) > target
+            });
+            if !coarse {
+                break;
+            }
+            let mut next = Vec::with_capacity(tris.len() * 4);
+            for t in &tris {
+                let mut mid = |i: usize, j: usize| -> (Vec3, Vec3) {
+                    let uvm = (t[i].0 + t[j].0) * 0.5;
+                    let (ka, kb) = (key(t[i].0), key(t[j].0));
+                    let p = if bedge.contains(&(ka, kb)) {
+                        // stay on the neighbor's chord; the halves remain boundary
+                        let km = key(uvm);
+                        bedge.insert((ka, km));
+                        bedge.insert((km, ka));
+                        bedge.insert((kb, km));
+                        bedge.insert((km, kb));
+                        (t[i].1 + t[j].1) * 0.5
+                    } else {
+                        on_surf(uvm)
+                    };
+                    (uvm, p)
+                };
+                let m01 = mid(0, 1);
+                let m12 = mid(1, 2);
+                let m20 = mid(2, 0);
+                next.push([t[0], m01, m20]);
+                next.push([m01, t[1], m12]);
+                next.push([m20, m12, t[2]]);
+                next.push([m01, m12, m20]);
+            }
+            tris = next;
+        }
+        // Orient every triangle by the face's outward radial at its centroid.
+        let sgn = if sense { 1.0 } else { -1.0 };
+        let mut out = Vec::with_capacity(tris.len());
+        for t in tris {
+            let (a, b, c) = (t[0].1, t[1].1, t[2].1);
+            let ctr = (a + b + c) * (1.0 / 3.0);
+            let w = ctr - origin;
+            let radial = (w - ez * w.dot(ez)) * sgn;
+            if (b - a).cross(c - a).dot(radial) >= 0.0 {
+                out.push([a, b, c]);
+            } else {
+                out.push([a, c, b]);
+            }
+        }
+        Some(out)
+    }
+
     fn triangulate_holed(
         outer_in: Vec<Vec3>,
         rings_in: Vec<Vec<Vec3>>,
