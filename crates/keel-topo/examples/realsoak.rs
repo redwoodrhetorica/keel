@@ -1132,28 +1132,193 @@ fn apply_op(op: Op, body: &Body, bound: VolBound, rng: &mut Lcg) -> Step {
                 ),
             }
         }
-        // Free-form ops with no clean realization on an arbitrary solid:
-        // decline gracefully and end here. These FAIL condition (b) -- they are
-        // not tutorial ops the kernel claims to perform on an arbitrary solid --
-        // so they are ARTIFACTs (by-design scope limits), never on the worklist.
+        // TRIM = cut the body by a plane and keep one side: a DIFFERENCE
+        // against a half-space realized as an oversized block (the standard
+        // kernel reduction; the boolean core carries it). The plane sits
+        // strictly inside the bbox so both sides are nonempty.
+        Op::Trim => {
+            let input_ok = input_is_sound(body);
+            let bb = body.bounding_box();
+            if !bb.min.is_finite() {
+                return Step::Decline("trim:empty".into(), Provenance::Artifact("empty-body"));
+            }
+            let ext = bb.max - bb.min;
+            let axis = rng.pick(3);
+            let frac = 0.3 + 0.4 * rng.f();
+            let m = ext.norm().max(1.0);
+            let (blo, bhi) = match axis {
+                0 => (
+                    Vec3::new(bb.min.x + ext.x * frac, bb.min.y - m, bb.min.z - m),
+                    Vec3::new(bb.max.x + m, bb.max.y + m, bb.max.z + m),
+                ),
+                1 => (
+                    Vec3::new(bb.min.x - m, bb.min.y + ext.y * frac, bb.min.z - m),
+                    Vec3::new(bb.max.x + m, bb.max.y + m, bb.max.z + m),
+                ),
+                _ => (
+                    Vec3::new(bb.min.x - m, bb.min.y - m, bb.min.z + ext.z * frac),
+                    Vec3::new(bb.max.x + m, bb.max.y + m, bb.max.z + m),
+                ),
+            };
+            let mut tool = Body::new();
+            if tool
+                .block(blo, bhi.x - blo.x, bhi.y - blo.y, bhi.z - blo.z)
+                .is_err()
+            {
+                return Step::Decline("trim:tool".into(), Provenance::Artifact("tool-build"));
+            }
+            let prov = if input_ok {
+                Provenance::Real
+            } else {
+                Provenance::Artifact("input-not-watertight")
+            };
+            match boolean(body, &tool, BoolOp::Difference, 1e-7) {
+                Err(fault) => Step::Decline(format!("trim:{}", fault_kind(&fault)), prov),
+                Ok(r) => {
+                    let informational = r
+                        .faults
+                        .iter()
+                        .all(|f| matches!(f, BoolFault::Coincident(..)));
+                    if !informational {
+                        let k = r.faults.first().map(fault_kind).unwrap_or_default();
+                        return Step::Decline(format!("trim:faulted:{k}"), prov);
+                    }
+                    audit(r.body, VolBound { lo: 0.0, hi: bound.hi }, "trim")
+                }
+            }
+        }
+        // ARRAY = a linear 2-element pattern: the body unioned with a
+        // translated copy (offset ~ one extent, mostly overlapping -- the
+        // realistic tutorial pattern). Transform + the boolean core.
+        Op::Array => {
+            let input_ok = input_is_sound(body);
+            let bb = body.bounding_box();
+            if !bb.min.is_finite() {
+                return Step::Decline("array:empty".into(), Provenance::Artifact("empty-body"));
+            }
+            let ext = bb.max - bb.min;
+            let axis = rng.pick(3);
+            let f = 0.7 + 0.35 * rng.f();
+            let d = match axis {
+                0 => Vec3::new(ext.x * f, 0.0, 0.0),
+                1 => Vec3::new(0.0, ext.y * f, 0.0),
+                _ => Vec3::new(0.0, 0.0, ext.z * f),
+            };
+            let copy = match body
+                .transformed(&keel_math::transform::Transform3::from_translation(d))
+            {
+                Err(err) => {
+                    return Step::Decline(
+                        format!("array:{}", topo_err(&err)),
+                        Provenance::Artifact("transform"),
+                    );
+                }
+                Ok(c) => c,
+            };
+            let prov = if input_ok {
+                Provenance::Real
+            } else {
+                Provenance::Artifact("input-not-watertight")
+            };
+            match boolean(body, &copy, BoolOp::Union, 1e-7) {
+                Err(fault) => {
+                    Step::Decline(format!("array-union:{}", fault_kind(&fault)), prov)
+                }
+                Ok(r) => {
+                    let informational = r
+                        .faults
+                        .iter()
+                        .all(|f| matches!(f, BoolFault::Coincident(..)));
+                    if !informational {
+                        let k = r.faults.first().map(fault_kind).unwrap_or_default();
+                        return Step::Decline(format!("array-union:faulted:{k}"), prov);
+                    }
+                    audit(
+                        r.body,
+                        VolBound {
+                            lo: bound.lo,
+                            hi: 2.0 * bound.hi,
+                        },
+                        "array",
+                    )
+                }
+            }
+        }
+        // SWEEP (straight-path subset) = a circular rod swept along a straight
+        // segment through the body, unioned on: exactly the tilted-cylinder
+        // union the boolean core seals. Curved-path sweep stays a missing
+        // feature (with loft/fill below).
+        Op::Sweep => {
+            let input_ok = input_is_sound(body);
+            let bb = body.bounding_box();
+            if !bb.min.is_finite() {
+                return Step::Decline("sweep:empty".into(), Provenance::Artifact("empty-body"));
+            }
+            let ext = bb.max - bb.min;
+            let diag = ext.norm().max(1e-6);
+            let c = (bb.min + bb.max) * 0.5;
+            let dir = Vec3::new(
+                0.4 + rng.f(),
+                (rng.f() - 0.5) * 0.8,
+                (rng.f() - 0.5) * 0.8,
+            );
+            let Some(dirn) = dir.try_normalize() else {
+                return Step::Decline("sweep:dir".into(), Provenance::Artifact("tool-build"));
+            };
+            let radius = diag * (0.06 + 0.08 * rng.f());
+            let len = diag * 1.6;
+            let origin = c - dirn * (len * 0.5)
+                + Vec3::new(
+                    0.0,
+                    (rng.f() - 0.5) * ext.y * 0.3,
+                    (rng.f() - 0.5) * ext.z * 0.3,
+                );
+            let mut rod = Body::new();
+            let Ok(frame) = keel_geom::surface::Frame3::from_z(origin, dirn) else {
+                return Step::Decline("sweep:frame".into(), Provenance::Artifact("tool-build"));
+            };
+            if rod.cylinder(frame, radius, len).is_err() {
+                return Step::Decline("sweep:tool".into(), Provenance::Artifact("tool-build"));
+            }
+            let rod_vol = core::f64::consts::PI * radius * radius * len;
+            let prov = if input_ok {
+                Provenance::Real
+            } else {
+                Provenance::Artifact("input-not-watertight")
+            };
+            match boolean(body, &rod, BoolOp::Union, 1e-7) {
+                Err(fault) => {
+                    Step::Decline(format!("sweep-union:{}", fault_kind(&fault)), prov)
+                }
+                Ok(r) => {
+                    let informational = r
+                        .faults
+                        .iter()
+                        .all(|f| matches!(f, BoolFault::Coincident(..)));
+                    if !informational {
+                        let k = r.faults.first().map(fault_kind).unwrap_or_default();
+                        return Step::Decline(format!("sweep-union:faulted:{k}"), prov);
+                    }
+                    audit(
+                        r.body,
+                        VolBound {
+                            lo: bound.lo,
+                            hi: bound.hi + rod_vol,
+                        },
+                        "sweep",
+                    )
+                }
+            }
+        }
+        // Genuinely missing features (no kernel reduction exists yet): loft
+        // (skin through sections) and fill (cap a free wire). Honest scope
+        // declines, on the FEATURE worklist, not the boolean frontier.
         Op::Loft => Step::Decline(
             "loft:unsupported-on-solid".into(),
             Provenance::Artifact("op-not-on-solid"),
         ),
-        Op::Sweep => Step::Decline(
-            "sweep:unsupported-on-solid".into(),
-            Provenance::Artifact("op-not-on-solid"),
-        ),
         Op::Fill => Step::Decline(
             "fill:unsupported-on-solid".into(),
-            Provenance::Artifact("op-not-on-solid"),
-        ),
-        Op::Array => Step::Decline(
-            "array:unsupported-on-solid".into(),
-            Provenance::Artifact("op-not-on-solid"),
-        ),
-        Op::Trim => Step::Decline(
-            "trim:unsupported-on-solid".into(),
             Provenance::Artifact("op-not-on-solid"),
         ),
     }
