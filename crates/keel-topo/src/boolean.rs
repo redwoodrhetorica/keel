@@ -6846,9 +6846,30 @@ fn assemble_boolean(
         ));
     }
     if !ok {
-        return Err(BoolFault::AssemblyFailed(
-            "degenerate or self-inconsistent result (mass != mesh)",
-        ));
+        // PROVENANCE SPLIT (harness component zero): "mass != mesh" is one
+        // downstream symptom with several upstream causes, and it was ~25% of
+        // all soak declines as a single opaque bucket. Keying the static
+        // message on the FIRST advisory fault splits the cluster for triage
+        // with no String plumbing (AssemblyFailed carries &'static str).
+        // Behavior is unchanged: every arm still declines.
+        return Err(BoolFault::AssemblyFailed(match faults.first() {
+            Some(BoolFault::Topo(_)) => {
+                "degenerate or self-inconsistent result (mass != mesh; imprint topo fault upstream)"
+            }
+            Some(BoolFault::IntersectionFailed(..)) => {
+                "degenerate or self-inconsistent result (mass != mesh; SSI failure upstream)"
+            }
+            Some(BoolFault::Tangent(..)) | Some(BoolFault::Coincident(..)) => {
+                "degenerate or self-inconsistent result (mass != mesh; tangent/coincident contact)"
+            }
+            Some(BoolFault::UnassemblableSeam(..)) => {
+                "degenerate or self-inconsistent result (mass != mesh; unassembled seam upstream)"
+            }
+            Some(BoolFault::AssemblyFailed(_)) => {
+                "degenerate or self-inconsistent result (mass != mesh; assembly fault upstream)"
+            }
+            None => "degenerate or self-inconsistent result (mass != mesh; clean imprint)",
+        }));
     }
     // Drop advisory process-warnings, but ONLY on a body that INDEPENDENTLY
     // verifies as a correct watertight solid: validate() passes AND the analytic
