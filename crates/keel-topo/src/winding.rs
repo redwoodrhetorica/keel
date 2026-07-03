@@ -104,6 +104,85 @@ impl Body {
         }
         v
     }
+
+    /// DIRECT topological watertightness (dossier 77 Part 1): no face-
+    /// bounding edge may be RADIAL-1 (exactly one incident fin) -- the
+    /// signature of an open sheet's boundary. A closed 2-manifold edge is
+    /// radial-2; keel's first-class non-manifold junctions (an interior
+    /// partition wall meeting the outer walls) are radial-3+ and LEGAL, so
+    /// the predicate is the minimal one that cannot cancel: radial >= 2.
+    /// (A strict forward/backward balance is TOO strong here: legitimate
+    /// non-regularized T-junctions carry odd radial counts.) Unlike the
+    /// signed net-area-vector `mesh_open_ratio`, which returned WATERTIGHT
+    /// on a body with nine radial-1 edges (the 73-FINDINGS seed-719 open
+    /// protrusion, whose opposite walls' area vectors cancelled), a count
+    /// cannot cancel.
+    pub(crate) fn radial_balanced(&self) -> bool {
+        for (_, e) in self.edges.iter() {
+            if e.radial.len() == 1 {
+                // Zero-length radial-1 edges are surgery LINT (a collapsed
+                // spur remnant), not an open sheet: no area can hang off a
+                // point. Only a radial-1 edge of REAL length marks a
+                // boundary.
+                let (Some(a), Some(b)) = (
+                    self.vertices.get(e.bounds.0).map(|v| v.point),
+                    self.vertices.get(e.bounds.1).map(|v| v.point),
+                ) else {
+                    return false;
+                };
+                if (a - b).norm() > 1e-9 || e.bounds.0 != e.bounds.1 {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// INDEPENDENT volume witness (dossier 77 Part 2): a generalized-
+    /// winding-number membership volume over the body's tightened AABB,
+    /// evaluated on a DETERMINISTIC low-discrepancy (R2) point set -- no
+    /// RNG, so results are reproducible run to run. GWN sums signed solid
+    /// angles (no divergence/flux reduction), so this is a genuine third
+    /// integrator alongside the analytic mass and the signed-tetra mesh:
+    /// their agreement is real verification, not one measurement twice.
+    /// COST is O(n * triangles): a LAST-RESORT adjudicator for the gate,
+    /// invoked only when mass and tessellation already disagree.
+    pub(crate) fn gwn_volume(&self, n: usize) -> f64 {
+        let tris = self.boundary_triangles();
+        if tris.is_empty() {
+            return 0.0;
+        }
+        let mut lo = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+        let mut hi = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for t in &tris {
+            for p in t {
+                lo = Vec3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
+                hi = Vec3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
+            }
+        }
+        let ext = hi - lo;
+        if !(ext.x > 0.0 && ext.y > 0.0 && ext.z > 0.0) {
+            return 0.0;
+        }
+        // R2 low-discrepancy sequence (Roberts): x_k = frac(k * alpha),
+        // alpha = (1/phi3, 1/phi3^2, 1/phi3^3) with phi3 the plastic number.
+        const A1: f64 = 0.819_172_513_396_164_4;
+        const A2: f64 = 0.671_043_606_703_789_2;
+        const A3: f64 = 0.549_700_477_901_960_2;
+        let mut hits = 0usize;
+        for k in 0..n {
+            let kf = (k + 1) as f64;
+            let p = Vec3::new(
+                lo.x + ext.x * (kf * A1).fract(),
+                lo.y + ext.y * (kf * A2).fract(),
+                lo.z + ext.z * (kf * A3).fract(),
+            );
+            if gwn_over(&tris, p) >= 0.5 {
+                hits += 1;
+            }
+        }
+        ext.x * ext.y * ext.z * (hits as f64 / n as f64)
+    }
 }
 
 #[cfg(test)]

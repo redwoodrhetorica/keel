@@ -6637,7 +6637,33 @@ fn assemble_boolean(
             }
             _ => true,
         };
-        self_consistent && bound_ok && tight_ok && mesh_consistent
+        // DOSSIER-77 three-way adjudication. RECOVERY ROW: a body the flux
+        // self-consistency declined (mass vs tessellated_volume disagree,
+        // often an f64 blow-up of the single-reference tess) is ACCEPTED
+        // only when (a) the DIRECT topological watertightness net passes
+        // (radial-balanced: no boundary edge -- the net-area-vector test
+        // false-negatived the seed-719 open sheet), (b) the op-volume bound
+        // and tight oracles hold, and (c) the INDEPENDENT GWN membership
+        // volume (a solid-angle integrator, no flux reduction) confirms the
+        // analytic mass within the band. A pure mass==mesh relaxation
+        // (two flux sums agreeing) provably admitted WRONG = 1
+        // (73-FINDINGS section 5); requiring the non-flux witness is what
+        // makes this row safe. If the witness sides with the tessellation
+        // instead, the analytic mass is the wrong one (the genuine green-
+        // slab class) and the decline stands.
+        let recovered = !self_consistent
+            && bound_ok
+            && tight_ok
+            && mesh_consistent
+            && body.radial_balanced()
+            && match bm {
+                Ok(mv) if mv.is_finite() && mv > 0.0 => {
+                    let w = body.gwn_volume(40_000);
+                    (w - mv).abs() <= 2e-2 * (1.0 + mv.abs())
+                }
+                _ => false,
+            };
+        (self_consistent || recovered) && bound_ok && tight_ok && mesh_consistent
     } else if let Ok(m) = body.mass_properties() {
         // SELF-CONSISTENCY gate (research file 47): for a well-formed
         // all-planar body the sense-exact mass_properties and the
@@ -6683,6 +6709,15 @@ fn assemble_boolean(
     // the 0.25 class still declines, and the soak's three-bucket oracle (WRONG=0)
     // catches any wrong that the looser net would admit.
     let ok = ok && body.mesh_open_ratio() <= 5e-2;
+    // DIRECT topological watertightness (dossier 77 Part 1): the net-area
+    // net above is necessary but NOT sufficient -- an open sheet's opposite
+    // walls can cancel to ~0 (seed 719: nine radial-1 boundary edges read
+    // WATERTIGHT). The radial-balance count cannot cancel. Decline-only.
+    if ok && !body.radial_balanced() {
+        return Err(BoolFault::AssemblyFailed(
+            "non-watertight result (radial-1 boundary edge)",
+        ));
+    }
     if !ok {
         return Err(BoolFault::AssemblyFailed(
             "degenerate or self-inconsistent result (mass != mesh)",
