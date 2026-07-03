@@ -23,6 +23,11 @@ impl Body {
     /// `Err(TopoError)` rather than producing a wrong body. Errors if the
     /// edge is not bounded by exactly two planar faces, or the cut fails.
     pub fn chamfer_edge(&self, edge: EdgeKey, distance: f64) -> Result<Body, TopoError> {
+        self.chamfer_edge_inner(edge, distance)
+            .and_then(|b| self.gate_blend_result(b))
+    }
+
+    fn chamfer_edge_inner(&self, edge: EdgeKey, distance: f64) -> Result<Body, TopoError> {
         // A plane-cylinder cap rim (the lip of a bore, a boss seam, a peg top)
         // is a cone-frustum bevel, a different construction from the two-planar
         // transversal cut. Dispatch by support geometry, mirroring `fillet_edge`.

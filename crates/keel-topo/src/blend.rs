@@ -1763,6 +1763,40 @@ impl Body {
     /// by exactly two faces, the corners are not simple degree-3, or the
     /// blend cannot be assembled at the requested `radius`.
     pub fn fillet_edge(&self, edge: EdgeKey, radius: f64) -> Result<Body, TopoError> {
+        self.fillet_edge_inner(edge, radius)
+            .and_then(|b| self.gate_blend_result(b))
+    }
+
+    /// Uniform DECLINE-never-WRONG post-condition for the public blend
+    /// entries. The per-rung self-checks (cap_rim, fillet_rim, ...) cover
+    /// their own construction, but `fillet_edge` has a dozen assembly exit
+    /// paths and at least one shipped a malformed body (mass_properties
+    /// declined, mesh 10.7k against a 3.4k input envelope -- the trim-chain
+    /// soak WRONG). Every returned body must be watertight-valid with the
+    /// analytic mass matching the tessellated mesh; anything else declines.
+    pub(crate) fn gate_blend_result(&self, b: Body) -> Result<Body, TopoError> {
+        b.validate()
+            .map_err(|_| TopoError::Precondition("blend: result invalid (post-gate)"))?;
+        let mass = b
+            .mass_properties()
+            .map_err(|_| TopoError::Precondition("blend: result mass declined (post-gate)"))?
+            .volume;
+        if !(mass.is_finite() && mass > 0.0) {
+            return Err(TopoError::Precondition(
+                "blend: result mass non-positive (post-gate)",
+            ));
+        }
+        let mesh = b.mesh_volume();
+        let rel = (mass - mesh).abs() / (1.0 + mass.abs());
+        if rel > 0.03 {
+            return Err(TopoError::Precondition(
+                "blend: result mass != mesh (post-gate)",
+            ));
+        }
+        Ok(b)
+    }
+
+    fn fillet_edge_inner(&self, edge: EdgeKey, radius: f64) -> Result<Body, TopoError> {
         let faces = self.faces_around_edge(edge);
         if faces.len() != 2 {
             return Err(TopoError::Precondition("fillet: edge needs two faces"));
