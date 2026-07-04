@@ -79,6 +79,114 @@ impl Body {
         tris
     }
 
+    /// The boundary tessellation from the EDGE-FIRST conforming path
+    /// (tessellate_face_watertight): shared per-edge polylines, so adjacent
+    /// faces emit identical chords and the soup has (near-)zero cracks. The
+    /// gate's volume/openness witnesses consume THIS mesh (Add 338): flux
+    /// volumes are only trustworthy on a closed soup, and the non-conforming
+    /// per-face mesh cracks on plane/cylinder junctions by design.
+    pub(crate) fn boundary_triangles_watertight(&self) -> Vec<[Vec3; 3]> {
+        let mut tris = Vec::new();
+        for face in self.face_keys() {
+            if self.is_interior_wall(face) {
+                continue;
+            }
+            tris.extend(self.tessellate_face_watertight(face, None));
+        }
+        tris
+    }
+
+    /// `tessellated_volume` over the conforming (watertight) boundary mesh.
+    pub(crate) fn tessellated_volume_conforming(&self) -> f64 {
+        let mut r: Option<Vec3> = None;
+        let mut v = 0.0f64;
+        for tri in self.boundary_triangles_watertight() {
+            let rr = *r.get_or_insert(tri[0]);
+            v += (tri[0] - rr).dot((tri[1] - rr).cross(tri[2] - rr)) / 6.0;
+        }
+        v
+    }
+
+    /// `mesh_open_ratio` over the conforming (watertight) boundary mesh.
+    pub(crate) fn mesh_open_ratio_conforming(&self) -> f64 {
+        let mut net = Vec3::ZERO;
+        let mut area2 = 0.0;
+        for t in self.boundary_triangles_watertight() {
+            let n = (t[1] - t[0]).cross(t[2] - t[0]);
+            net = net + n;
+            area2 += n.norm();
+        }
+        if area2 <= 1e-30 {
+            return 0.0;
+        }
+        net.norm() / area2
+    }
+
+    /// Diagnostic (env KEEL_CRACK_DEBUG): attribute unmatched mesh edges to
+    /// the face class that emitted them. A crack is a tessellation edge used
+    /// an odd number of times across the whole boundary mesh (quantized at
+    /// 1e-6): the two incident faces meshed their shared topological edge
+    /// with different polylines. The histogram names WHICH surface classes
+    /// crack -- the cracked-flux decline family's triage signal.
+    pub(crate) fn crack_report(&self) {
+        use keel_geom::surface::Surface3;
+        use std::collections::HashMap;
+        let q = |p: Vec3| -> (i64, i64, i64) {
+            (
+                (p.x * 1e6).round() as i64,
+                (p.y * 1e6).round() as i64,
+                (p.z * 1e6).round() as i64,
+            )
+        };
+        type K = ((i64, i64, i64), (i64, i64, i64));
+        let mut uses: HashMap<K, i32> = HashMap::new();
+        let mut emitter: HashMap<K, &'static str> = HashMap::new();
+        for face in self.face_keys() {
+            if self.is_interior_wall(face) {
+                continue;
+            }
+            let kind = match self.face_surface3(face) {
+                Some(Surface3::Plane(_)) => "plane",
+                Some(Surface3::Cylinder(_)) => "cylinder",
+                Some(Surface3::Cone(_)) => "cone",
+                Some(Surface3::Sphere(_)) => "sphere",
+                Some(Surface3::Torus(_)) => "torus",
+                None => "nurbs-surface",
+            };
+            for t in self.tessellate_face_watertight(face, None) {
+                for k in 0..3 {
+                    let (a, b) = (q(t[k]), q(t[(k + 1) % 3]));
+                    if a == b {
+                        continue;
+                    }
+                    let key = if a <= b { (a, b) } else { (b, a) };
+                    *uses.entry(key).or_insert(0) += 1;
+                    emitter.entry(key).or_insert(kind);
+                }
+            }
+        }
+        let mut hist: HashMap<&'static str, (usize, Option<Vec3>)> = HashMap::new();
+        for (key, n) in &uses {
+            if n % 2 != 0 {
+                let e = hist.entry(emitter[key]).or_insert((0, None));
+                e.0 += 1;
+                if e.1.is_none() {
+                    let (a, _) = key;
+                    e.1 = Some(Vec3::new(
+                        a.0 as f64 / 1e6,
+                        a.1 as f64 / 1e6,
+                        a.2 as f64 / 1e6,
+                    ));
+                }
+            }
+        }
+        let mut rows: Vec<_> = hist.into_iter().collect();
+        rows.sort_by_key(|(_, (n, _))| std::cmp::Reverse(*n));
+        for (kind, (n, at)) in rows {
+            eprintln!("  CRACK {kind}: {n} odd-use mesh edges (e.g. near {at:?})");
+        }
+    }
+
     /// Volume enclosed by the boundary tessellation (signed sum of
     /// tetrahedra from the origin; positive for an outward-oriented
     /// closed surface). Surface-type-agnostic, so it gives a positive
@@ -148,7 +256,9 @@ impl Body {
     /// COST is O(n * triangles): a LAST-RESORT adjudicator for the gate,
     /// invoked only when mass and tessellation already disagree.
     pub(crate) fn gwn_volume(&self, n: usize) -> f64 {
-        let tris = self.boundary_triangles();
+        // The witness integrates over the CONFORMING mesh (Add 338): on the
+        // cracked non-conforming soup the winding is ill-defined near cracks.
+        let tris = self.boundary_triangles_watertight();
         if tris.is_empty() {
             return 0.0;
         }

@@ -6657,13 +6657,18 @@ fn assemble_boolean(
         // Recovering those passes SAFELY needs an independent closed-form/refined-
         // tess CONFIRMATION per recovered body, not a blanket band widening. Kept
         // at 2% until that safer recovery exists (DECLINE-never-WRONG > +passes).
-        let v = body.tessellated_volume();
+        // Gate witnesses read the CONFORMING (edge-first watertight) mesh
+        // (Add 338): flux volumes are reference-dependent on a cracked soup,
+        // and the audit measured the old per-face mesh cracking on ordinary
+        // plane/cylinder junctions -- manufacturing 5-20% tess-vs-mass drift
+        // on bodies whose geometry is exact. Bands unchanged.
+        let v = body.tessellated_volume_conforming();
         let bm = body.mass_properties().map(|m| m.volume);
         if std::env::var("KEEL_BOOL_DEBUG").is_ok() {
             eprintln!(
                 "  curved gate: tess {v} mass {bm:?} mesh {} open_ratio {:.5}",
                 body.mesh_volume(),
-                body.mesh_open_ratio()
+                body.mesh_open_ratio_conforming()
             );
         }
         let self_consistent = match bm {
@@ -6801,7 +6806,10 @@ fn assemble_boolean(
         // (the audit's measured class: mesh-vs-mass within 3% while the
         // single-reference tess drifts 5-20%); on a CLOSED mesh tess==mesh
         // to f64 and a flux failure means the ANALYTIC MASS is the outlier.
-        let open = body.mesh_open_ratio();
+        let open = body.mesh_open_ratio_conforming();
+        if open > 1e-3 && std::env::var("KEEL_CRACK_DEBUG").is_ok() {
+            body.crack_report();
+        }
         let why = if !bound_ok {
             "degenerate or self-inconsistent result (volume outside the operand op-bound)"
         } else if !tight_ok {
@@ -6878,7 +6886,7 @@ fn assemble_boolean(
     // both ways: `large_offset_sphere_intersection_never_silent_wrong` asserts
     // the 0.25 class still declines, and the soak's three-bucket oracle (WRONG=0)
     // catches any wrong that the looser net would admit.
-    let (ok, why) = if ok && body.mesh_open_ratio() > 5e-2 {
+    let (ok, why) = if ok && body.mesh_open_ratio_conforming() > 5e-2 {
         (
             false,
             "non-watertight result (mesh open_ratio > 5%)",
