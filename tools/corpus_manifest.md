@@ -1,0 +1,85 @@
+# Keel Kernel Research Dossier Corpus Manifest
+
+One line per dossier file, mapping dossier number and filename to decline signatures.
+
+- 01 (01-topology-euler-operators.md) - B-rep Topology Data Structures, Euler Operators, and Solid Modeling Theory - targets: n/a
+- 02 (02-nonmanifold-cellular.md) - Non-Manifold and Cellular Topology for Solid Modeling - targets: n/a
+- 03 (03-local-operations-direct-editing.md) - Local Operations and Direct Editing in B-rep Solid Modeling - targets: n/a
+- 04 (04-constraint-solving-2d-profiles.md) - Geometric Constraint Solving and 2D Profile Computational Geometry - targets: n/a
+- 05 (05-tessellation-faceting.md) - Tessellation and Faceting of B-rep Models as a Kernel Service - targets: n/a
+- 06 (06-interrogation-hlr.md) - Geometric Interrogation, Silhouettes, and Hidden Line Removal for B-rep/NURBS Models - targets: n/a
+- 07 (07-persistent-naming-sessions.md) - Persistent Naming and Kernel Session Management - targets: n/a
+- 08 (08-kernel-engineering.md) - Kernel Engineering Practice: Spatial Acceleration, Testing Methodology, and API Design - targets: n/a
+- 09 (09-mesh-implicit-hybrid.md) - Mesh Booleans, Implicit/SDF Modeling, and Hybrid B-rep/Mesh/Implicit Modeling - targets: n/a
+- 10 (10-minkowski-medial-midsurface.md) - Minkowski Sums, Swept Volumes, Medial Axis, and Midsurface Extraction - targets: n/a
+- 11 (11-curved-exact-predicates.md) - Exact and Filtered Geometric Predicates for Curved Geometry - targets: n/a
+- 12 (12-3d-constraints-direct-modeling.md) - 3D Constraint Solving on Live B-reps and Geometric Relation Inference for Direct Modeling - targets: n/a
+- 13 (13-import-healing-extension.md) - Import Healing Pipelines and Surface Extension - targets: n/a
+- 14 (14-determinism-serialization.md) - Determinism / Reproducibility Engineering and Kernel Serialization / Schema Evolution - targets: n/a
+- 15 (15-feature-recognition.md) - Feature Recognition in B-rep Models: Classical and Machine Learning - targets: n/a
+- 16 (16-assembly-layer.md) - The Assembly Layer: Instancing, Large-Assembly Management, and Lightweight Representation - targets: n/a
+- 17 (17-gdt-pmi-tolerances.md) - GD&T, PMI, and Tolerance Semantics in CAD Systems - targets: n/a
+- 18 (18-patent-ip-landscape.md) - Patent and IP Landscape for CAD Geometry Kernel Algorithms - targets: n/a
+- 19 (19-parametric-regeneration.md) - Parametric Regeneration Architecture - targets: n/a
+- 20 (20-sheet-metal.md) - Sheet Metal Modeling as Kernel-Level Operations - targets: n/a
+- 21 (21-kinematics-motion.md) - Kinematics and Motion Layer for CAD Assemblies - targets: n/a
+- 22 (22-model-diff-comparison.md) - CAD Model Comparison, Differencing, and Shape Similarity - targets: n/a
+- 23 (23-metrology-fitting.md) - Metrology-Grade Geometric Fitting Algorithms - targets: n/a
+- 24 (24-canonical-geometry-recovery.md) - Canonical Geometry Recovery: Recognizing Analytic Geometry Hidden in Splines - targets: n/a
+- 25 (25-parasolid-capability-map.md) - Parasolid Capability Map - targets: n/a
+- 26 (26-transfinite-nsided-surfacing.md) - Transfinite and N-Sided Surface Construction - targets: features
+- 27 (27-free-form-deformation.md) - Free-Form Deformation and Shape Deformation Operations - targets: n/a
+- 28 (28-fillet-chamfer-engine.md) - The Complete Fillet and Chamfer Engine: Industrial Edge-Finishing Operations - targets: blends/fillet/chamfer
+- 29 (29-dirty-geometry-graceful-degradation.md) - Graceful Degradation and Best-Effort Modeling on Dirty Geometry - targets: n/a
+- 30 (30-imperfect-brep-defect-handling.md) - Robust Operations on Imperfect B-Reps: Defect Taxonomy and Per-Defect Repair/Tolerate Techniques - targets: n/a
+- 31 (31-xnurbs-capability-map.md) - XNURBS Capability Map - targets: n/a
+- 32 (32-variational-surface-design.md) - Variational and Energy-Minimization Surface Design - targets: n/a
+- 33 (33-constrained-surfacing-continuity.md) - Constrained NURBS Surface Fitting and Inter-Patch Continuity - targets: n/a
+- 34 (34-test-corpus-adversarial-engineering.md) - Test Corpus and Adversarial Robustness Engineering - targets: n/a
+- 35 (35-verification-validated-numerics-oracles.md) - Verification, Validated Numerics, and Correctness Oracles - targets: n/a
+- 36 (36-performance-parallelism-memory.md) - Performance, Parallelism, and Memory Architecture for a B-rep Kernel - targets: n/a
+- 37 (37-numerical-substrate.md) - The Numerical Substrate of the Keel Kernel - targets: n/a
+- 38 (38-step-ap242-import.md) - STEP AP242 Import: Entity-by-Entity Schema-to-Kernel Mapping - targets: n/a
+- 39 (39-coincident-tangent-face-booleans.md) - Coincident, Coplanar, and Tangent Face Handling in B-rep Boolean Operations - targets: tangent/on-on
+- 40 (40-blend-fillet-surface-generation.md) - Blend / Fillet Surface Generation (Exact-Analytic and NURBS) - targets: blends/fillet/chamfer
+- 41 (41-blend-overflow-radius-feature-failures.md) - Blend Overflow and Radius-versus-Local-Feature Failure Handling - targets: blends/fillet/chamfer
+- 42 (42-russian-c3d-literature.md) - Russian-Language Literature on CAD Geometry Kernels (C3D / Golovanov / ASCON) - targets: n/a
+- 43 (43-chinese-cagd-literature.md) - Chinese-Language CAGD and CAD-Kernel Literature: A Native-Language Pass - targets: n/a
+- 44 (44-concave-fillet-topology-surgery.md) - Concave (Reentrant) Fillet Topology Surgery and the Euler-Operator Sequence - targets: blends/fillet/chamfer
+- 45 (45-genus1-solid-of-revolution-euler-sequence.md) - Genus-1 Solid of Revolution by Euler Operators: the Tube / Annular Solid Sequence - targets: n/a
+- 46 (46-face-orientation-sense-convention.md) - Face Orientation / Sense Convention: Unifying Keel's Two Construction Paths - targets: n/a
+- 47 (47-boolean-result-assembly.md) - Robust Boolean Result Assembly: Not Dropping the Tilted Cut Face - targets: n/a
+- 48 (48-nurbs-skinning-lofting.md) - NURBS Skinning / Lofting with Cross-Section Continuity - targets: features
+- 49 (49-sweep-rmf.md) - Sweep Along an Arbitrary Path with Rotation-Minimizing Frames - targets: features
+- 50 (50-shell-offset-thicken.md) - Shell / Hollow / Thicken / Whole-Body Offset (Phase-4 family, roadmap 41-45) - targets: shell offset
+- 51 (51-sheet-bodies-ops.md) - Sheet / Open-Body Topology and Sheet Operations - targets: features
+- 52 (52-persistent-naming-keel.md) - Persistent Topological Naming for Keel: the Keel-specific application - targets: n/a
+- 53 (53-vertex-setback-blends.md) - Vertex and Setback Blends: the Corner where Two or Three Edge Blends Meet - targets: blends/fillet/chamfer
+- 54 (54-partial-span-blends-runouts.md) - Range-controlled / partial-span blends and runouts (Parasolid item 55) - targets: blends/fillet/chamfer
+- 55 (55-blend-networks-mitring.md) - Blend networks and mitring: chains, junctions, ordering, and the decision procedure - targets: blends/fillet/chamfer
+- 56 (56-blend-overflow-handling.md) - Blend Overflow Handling: Construction Algorithms for Cliff, Notch, Smooth, and Cap - targets: blends/fillet/chamfer
+- 57 (57-nonmanifold-general-booleans.md) - Booleans on general / non-manifold bodies (Parasolid capability item 29) - targets: curved boolean core
+- 58 (58-ssi-curved-matrix.md) - Curved surface-surface-intersection matrix: completing the analytic SSI grid for the overlapping-curved boolean frontier - targets: curved boolean core
+- 59 (59-curved-boolean-assembly.md) - Curved boolean assembly: stitching cross-operand CURVED seams into a valid shell - targets: curved boolean core
+- 60 (60-curved-mass-integration.md) - Curved-trim mass integration completeness: closing the Green-slab gaps that block correctly-assembled curved results - targets: curved boolean core
+- 61 (61-disjointness-certificate.md) - A provable disjointness certificate for the disjoint-union combine path: a sound non-intersection proof for analytic and NURBS B-rep solids - targets: n/a
+- 62 (62-sphere-difference-trap.md) - The sphere-minus-sphere difference trap: closing the one silent-malformed escape from DECLINE-never-WRONG - targets: n/a
+- 63 (63-adaptive-curved-tessellation.md) - Curvature-adaptive curved tessellation vs the mass gate: decoupling the self-consistency check from mesh density - targets: curved boolean core
+- 64 (64-periodic-domain-seam-split.md) - The seam-aware periodic-domain split: partitioning a cone / cylinder / sphere parameter domain by seam curves and re-threading each fragment's closed pcurve loop - targets: curved boolean core
+- 65 (65-canonical-curved-seam-identity.md) - Canonical curved-seam identity: the tolerant EdgeId and the shared cross-operand subdivision - targets: curved boolean core
+- 66 (66-curved-multiloop-face-mass.md) - The curved multi-loop-face mass witness: the cylinder dual of the cone/sphere rectangle-witness, and exact inner-loop subtraction for holed lateral faces - targets: curved boolean core
+- 67 (67-sphere-nurbs-cut-classify.md) - Frame-robust sphere NURBS-cut classify: a frame-agnostic strictly-interior point for a spherical region bounded by arbitrary closed NURBS loops (the band-and-cap discriminator that gates select_faces and the tessellation anchor) - targets: curved boolean core
+- 68 (68-sphere-nurbs-rim-mass.md) - NURBS-rim sphere band/cap mass: the Green-slab generalisation from circle rims to arbitrary NURBS loops - targets: curved boolean core
+- 69 (69-sphere-nurbs-rim-tessellation.md) - NURBS-rim sphere tessellation watertightness: edge-conforming band meshing at the shared seam with the cyl / cone wall - targets: curved boolean core
+- 70 (70-fillet-endcap-topology.md) - Fillet end-cap topology beyond Single and Roof: the multi-face cap and the parallel-cap extend on compound bodies - targets: blends/fillet/chamfer
+- 71 (71-post-fillet-curved-mass.md) - Post-fillet curved-face mass: the Green-slab on a fillet-TRIMMED cylinder support face, the blend-trimmed-support analog of dossier 66 - targets: blends/fillet/chamfer
+- 72 (72-disjoint-curved-union-mass.md) - Disjoint curved-union mass: why analytic mass_properties collapses on a multi-lump combine_disjoint result, and the orientation fix - targets: n/a
+- 73 (73-compound-operand-boolean-assembly-FINDINGS.md) - Compound-operand boolean assembly: instrumented attribution of the dominant `AssemblyFailed` / `UnassemblableSeam` decline class, and the proven tractability boundary - targets: curved boolean core
+- 73 (73b-coedge-pairing-FINDINGS.md) - 73b . Compound-operand `unmatched-coedge`: the T-junction imprint root cause, a landed fix for the clean slice, and the seam-crosses-hole residual - targets: curved boolean core
+- 73 (73c-seam-crosses-hole-FINDINGS.md) - 73c . Seam-crosses-hole: a landed face-with-hole arrangement split for the isolated case, and the precise boundary where seed 715 still needs the compound (hole + sibling-T-junction) arrangement - targets: curved boolean core
+- 76 (76-overlay-impl-findings.md) - The unified per-face planar-overlay imprint: arrange {outer loop, hole loops, seam chain} on one compound face and re-form the sub-faces in one pass, with the exact hole-winding tractability boundary - targets: curved boolean core
+- 76 (76-per-face-planar-overlay-imprint.md) - The per-face planar-overlay imprint: arranging {outer loop, hole loops, all seam chains} on one face and re-forming the sub-faces in one pass - targets: curved boolean core
+- 77 (77-watertightness-witness-safe-recovery.md) - The WRONG-safe watertightness witness: a direct radial-count watertightness net plus an independent generalized-winding-number volume for safe assemble-gate recovery - targets: curved boolean core
+- 77 (77b-gate-audit-FINDINGS.md) - 77b . The decline-detector audit: adequate, not over-strict; 83% of curved-gate declines are partial-imprint open sheets - targets: curved boolean core
+
+Total dossier files: 79
