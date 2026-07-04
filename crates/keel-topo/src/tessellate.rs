@@ -143,6 +143,25 @@ impl Body {
                     .tessellate_lateral_conforming(
                         face, cy.frame.origin, cy.frame.x, cy.frame.y, cy.frame.z, sense, tol,
                     )
+                    // Non-wrapping trimmed patch the band path declines (a
+                    // fillet band, a clipped-seam bite): the unrolled-earcut
+                    // path (Add 336) is conforming BY CONSTRUCTION -- it
+                    // builds its boundary from loop_polygon_conforming's
+                    // shared per-edge polylines -- so it belongs in the
+                    // watertight dispatch, not just the oracle path. The
+                    // measured cracked-flux cluster was dominated by exactly
+                    // these laterals bailing to the non-conforming grid.
+                    .or_else(|| {
+                        let u = self.tessellate_cylinder_unrolled(face, cy, sense, tol);
+                        if std::env::var("KEEL_CRACK_DEBUG").is_ok() {
+                            eprintln!(
+                                "WTCYL {face:?}: lateral_conforming=None unrolled={} loops={}",
+                                u.is_some(),
+                                self.faces.get(face).map(|f| f.loops.len()).unwrap_or(0)
+                            );
+                        }
+                        u
+                    })
                     .unwrap_or_default(),
                 Surface3::Cone(co) => self
                     .tessellate_lateral_conforming(
@@ -365,6 +384,15 @@ impl Body {
         let (up_ring, up_closed) = order_ring(upper, &angle);
         if low_closed != up_closed {
             return None;
+        }
+        if std::env::var("KEEL_CRACK_DEBUG").is_ok() {
+            eprintln!(
+                "LATCONF {face:?}: loops={} closed={} low={} up={}",
+                self.faces.get(face).map(|f| f.loops.len()).unwrap_or(0),
+                low_closed,
+                low_ring.len(),
+                up_ring.len()
+            );
         }
         Some(orient_outward(
             ribbon(&low_ring, &up_ring, low_closed, &angle),
