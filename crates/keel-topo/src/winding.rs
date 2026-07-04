@@ -246,6 +246,46 @@ impl Body {
     /// on a body with nine radial-1 edges (the 73-FINDINGS seed-719 open
     /// protrusion, whose opposite walls' area vectors cancelled), a count
     /// cannot cancel.
+    /// Env KEEL_RADIAL_DEBUG: dump every radial-1 edge (endpoints, curve
+    /// kind, the lone fin's face surface) -- the open-sheet forensics probe.
+    pub(crate) fn dump_radial_ones(&self) {
+        use keel_geom::surface::Surface3;
+        for (ek, e) in self.edges.iter() {
+            if e.radial.len() != 1 {
+                continue;
+            }
+            let (a, b) = (
+                self.vertices.get(e.bounds.0).map(|v| v.point),
+                self.vertices.get(e.bounds.1).map(|v| v.point),
+            );
+            let ck = e.curve.and_then(|(k, _)| self.curves.get(k));
+            let kind = match ck {
+                Some(keel_geom::curve::Curve3::Line(_)) => "line",
+                Some(keel_geom::curve::Curve3::Circle(_)) => "circle",
+                Some(keel_geom::curve::Curve3::Ellipse(_)) => "ellipse",
+                Some(keel_geom::curve::Curve3::Nurbs(n)) if n.degree() <= 1 => "seg",
+                Some(keel_geom::curve::Curve3::Nurbs(_)) => "nurbs",
+                None => "none",
+            };
+            let surf = e
+                .radial
+                .first()
+                .and_then(|&fk| self.fins.get(fk))
+                .and_then(|f| self.loops.get(f.owner))
+                .map(|l| l.face)
+                .map(|face| match self.face_surface3(face) {
+                    Some(Surface3::Plane(_)) => "plane",
+                    Some(Surface3::Cylinder(_)) => "cylinder",
+                    Some(Surface3::Cone(_)) => "cone",
+                    Some(Surface3::Sphere(_)) => "sphere",
+                    Some(Surface3::Torus(_)) => "torus",
+                    None => "nurbs-surf",
+                })
+                .unwrap_or("?");
+            eprintln!("  RADIAL1 {ek:?} {kind} on {surf}: {a:?} -> {b:?}");
+        }
+    }
+
     pub(crate) fn radial_balanced(&self) -> bool {
         for (_, e) in self.edges.iter() {
             if e.radial.len() == 1 {

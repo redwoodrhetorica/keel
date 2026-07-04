@@ -2312,6 +2312,15 @@ impl Body {
                 // sample dominated this function's residual cost; the
                 // chord polygon is identical without the collinear
                 // interior points). Curved fins keep the samples.
+                // A circle/ellipse ARC with NO recorded arc_sweep and two
+                // distinct vertices samples its FULL carrier in
+                // fin_curve_samples (endpoint-ambiguous wrap direction), which
+                // poisons the winding polygon with the whole ring: the face's
+                // interior sample then lands off the true face, classify drops
+                // the wall WHOLESALE, and its neighbors go radial-1 (the
+                // 83%-of-gate open-sheet class, Add 341 forensics). Endpoints
+                // only for those fins -- the same cure as the cylinder
+                // theta-span (Add 334 ride-along).
                 let straight = self
                     .fins
                     .get(cur)
@@ -2320,6 +2329,10 @@ impl Body {
                         None => true,
                         Some(keel_geom::curve::Curve3::Line(_)) => true,
                         Some(keel_geom::curve::Curve3::Nurbs(n)) => n.degree() <= 1,
+                        Some(keel_geom::curve::Curve3::Circle(_))
+                        | Some(keel_geom::curve::Curve3::Ellipse(_)) => {
+                            e.arc_sweep.is_none() && e.bounds.0 != e.bounds.1
+                        }
                         Some(_) => false,
                     })
                     .unwrap_or(true);
@@ -6848,6 +6861,9 @@ fn assemble_boolean(
         // first so the family unifies with the hard radial-1 class and the
         // worklist routes to the stitch/seam dossiers (65/73).
         let why = if !body.radial_balanced() {
+            if std::env::var("KEEL_RADIAL_DEBUG").is_ok() {
+                body.dump_radial_ones();
+            }
             "non-watertight result (radial-1 boundary edge)"
         } else if !bound_ok {
             "degenerate or self-inconsistent result (volume outside the operand op-bound)"
