@@ -6796,10 +6796,40 @@ fn assemble_boolean(
             && match bm {
                 Ok(mv) if mv.is_finite() && mv > 0.0 => {
                     let w = body.gwn_volume(40_000);
-                    (w - mv).abs() <= 2e-2 * (1.0 + mv.abs())
+                    (w - mv).abs() <= 2e-2 * (1.0 + mv.abs()) || {
+                        // REFINED-TESSELLATION confirmation (Add 340, the
+                        // over-strictness doctrine's prescribed recovery):
+                        // the default-tol witness can sit outside the 2%
+                        // band from CHORDAL COARSENESS alone (the audit's
+                        // measured ~3%-off class). Re-tessellate at a fine
+                        // chord and accept iff the refined flux volume
+                        // converges to the analytic mass within the SAME
+                        // unchanged 2% band -- an independent per-body
+                        // confirmation, not a band widening. Guarded by
+                        // bound_ok + tight_ok + mesh_consistent + the
+                        // radial net above, exactly like the GWN row.
+                        let bb = body.bounding_box();
+                        let diag = (bb.max - bb.min).norm();
+                        if diag.is_finite() && diag > 0.0 {
+                            let vr = body.tessellated_volume_tol(1e-3 * (1.0 + diag));
+                            vr.is_finite() && (vr - mv).abs() <= 2e-2 * (1.0 + mv.abs())
+                        } else {
+                            false
+                        }
+                    }
                 }
                 _ => false,
             };
+        if std::env::var("KEEL_GATE_DEBUG").is_ok() && !(self_consistent || recovered) {
+            let bb = body.bounding_box();
+            let diag = (bb.max - bb.min).norm();
+            eprintln!(
+                "  GATE-ROW: self={self_consistent} bound={bound_ok} tight={tight_ok} meshc={mesh_consistent} radial={} gwn={:.4} vref={:.4} mass={bm:?}",
+                body.radial_balanced(),
+                body.gwn_volume(40_000),
+                body.tessellated_volume_tol(1e-3 * (1.0 + diag)),
+            );
+        }
         // Witness attribution. The flux row splits by mesh closure: on a
         // CRACKED mesh (open_ratio > 1e-3) both flux volumes are reference-
         // dependent and unreliable, so the decline is tessellator-attributed
@@ -6810,7 +6840,16 @@ fn assemble_boolean(
         if open > 1e-3 && std::env::var("KEEL_CRACK_DEBUG").is_ok() {
             body.crack_report();
         }
-        let why = if !bound_ok {
+        // RADIAL FIRST (Add 340): the gate-row instrumentation showed the
+        // dominant "flux inconsistency" family is RADIALLY UNBALANCED (open
+        // sheets) with every independent witness (gwn, refined tess, mesh)
+        // agreeing ~5-20% BELOW the analytic mass -- genuinely malformed
+        // assembly, not tessellation noise. Attribute by the topological net
+        // first so the family unifies with the hard radial-1 class and the
+        // worklist routes to the stitch/seam dossiers (65/73).
+        let why = if !body.radial_balanced() {
+            "non-watertight result (radial-1 boundary edge)"
+        } else if !bound_ok {
             "degenerate or self-inconsistent result (volume outside the operand op-bound)"
         } else if !tight_ok {
             "degenerate or self-inconsistent result (exact pair oracle disagrees with mass)"

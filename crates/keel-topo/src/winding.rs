@@ -107,6 +107,27 @@ impl Body {
         v
     }
 
+    /// `tessellated_volume` at an explicit chord tolerance: the REFINED
+    /// witness for the gate's recovery row (Add 340). At a fine chord the
+    /// flux volume converges to the true B-rep volume (chordal sag AND crack
+    /// widths shrink together), so a body whose DEFAULT-tol witness sits just
+    /// outside the 2% band from coarseness alone confirms here, while a
+    /// genuinely wrong body converges to its wrong value and still declines.
+    pub(crate) fn tessellated_volume_tol(&self, chord_tol: f64) -> f64 {
+        let mut r: Option<Vec3> = None;
+        let mut v = 0.0f64;
+        for face in self.face_keys() {
+            if self.is_interior_wall(face) {
+                continue;
+            }
+            for tri in self.tessellate_face_tol(face, chord_tol) {
+                let rr = *r.get_or_insert(tri[0]);
+                v += (tri[0] - rr).dot((tri[1] - rr).cross(tri[2] - rr)) / 6.0;
+            }
+        }
+        v
+    }
+
     /// `mesh_open_ratio` over the conforming (watertight) boundary mesh.
     pub(crate) fn mesh_open_ratio_conforming(&self) -> f64 {
         let mut net = Vec3::ZERO;
