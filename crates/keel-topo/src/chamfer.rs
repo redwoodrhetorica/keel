@@ -1,18 +1,22 @@
 //! Edge chamfer (parity items 52 constant + 53 variable/asymmetric; the
-//! first blend-family operation). A setback chamfer on a convex edge
-//! between two PLANAR faces, done as a transversal boolean: subtract a
-//! prism whose chamfer face slices the corner at the setback(s), with its
-//! other faces lying outside the body so the cut stays transversal (no
-//! coincident-face handling needed). For unequal setbacks (d1 != d2) the
-//! chamfer face is a thin OBLIQUE plane; assembling it is the general-
-//! position-boolean keystone (LOG Addendum 110). Curved-face chamfers and
-//! fillets (arc cross-section) are follow-ups.
+//! first blend-family operation). A chamfer on a convex edge between two
+//! PLANAR faces, implemented as a local trim-and-stitch surgery (mirroring
+//! fillet_edge_inner) with a global-boolean fallback. The stitch path
+//! avoids running a global boolean on the body, so it is immune to the
+//! UnassemblableSeam / radial-1 faults that fired when a triangular prism
+//! cutter crossed curved faces elsewhere in the body. The boolean fallback
+//! fires only when the stitch declines (e.g. multi-face cap at an end
+//! vertex), so it still covers the cases the stitch does not yet handle.
+//!
+//! KEEL_CHAMFER_DEBUG=1 prints the stitch decline reason and any boolean
+//! fallback fault so forensics remain possible.
 
 use crate::Body;
 use crate::body::TopoError;
 use crate::boolean::{BoolOp, boolean};
 use crate::entity::{EdgeKey, SurfaceGeom};
-use keel_geom::surface::Surface3;
+use keel_geom::curve::{Curve3, Line3};
+use keel_geom::surface::{Frame3, Plane3, Surface3};
 
 impl Body {
     /// Chamfer `edge` with equal setback `distance` (model units) on each
@@ -47,12 +51,9 @@ impl Body {
 
     /// Chamfer `edge` with independent setbacks `d1` on its first adjacent
     /// face and `d2` on its second (parity item 53: variable / two-offset
-    /// chamfer). The cut face is a thin OBLIQUE transversal plane when
-    /// `d1 != d2`; assembling it is the general-position-boolean keystone
-    /// (LOG Addendum 110). Errors if the edge is not bounded by exactly two
-    /// planar faces, or the cut fails. The adjacent-face order is the
-    /// deterministic `faces_around_edge` order; query it if the caller needs
-    /// to map a specific setback to a specific face.
+    /// chamfer). Tries the local trim-and-stitch surgery first; falls back
+    /// to the global-boolean path if the stitch declines. The adjacent-face
+    /// order is the deterministic `faces_around_edge` order.
     pub fn chamfer_edge_asymmetric(
         &self,
         edge: EdgeKey,
@@ -96,36 +97,230 @@ impl Body {
         if u2.dot(n1) > 0.0 {
             u2 = u2 * -1.0;
         }
+
+        // Try the local trim-and-stitch path first: immune to curved faces
+        // elsewhere in the body (no global boolean). Falls back to the
+        // global-boolean cutter for topologies the stitch doesn't cover
+        // (multi-face cap at an end vertex).
+        let stitch = self.chamfer_edge_stitch(
+            edge, v0, v1, p0, t, faces[0], faces[1], n1, n2, u1, u2, d1, d2,
+        );
+        if stitch.is_ok() {
+            return stitch;
+        }
+        if std::env::var("KEEL_CHAMFER_DEBUG").is_ok() {
+            eprintln!(
+                "[CHAMFER_DEBUG] stitch declined ({:?}), trying boolean fallback",
+                stitch.as_ref().err()
+            );
+        }
         let bisect = (n1 + n2)
             .try_normalize()
             .ok_or(TopoError::Precondition("chamfer: degenerate corner"))?;
+        self.chamfer_edge_boolean(p0, len, t, bisect, u1, u2, d1, d2)
+    }
 
-        // Cutting prism: cross-section triangle in the plane through p0
-        // perpendicular to the edge -- two chamfer-line points (a, b) on
-        // the faces, and an apex (c) well OUTSIDE the body along the
-        // outward bisector so only the chamfer face (a-b) cuts the body.
+    /// Local trim-and-stitch chamfer: imprint setback lines on each support,
+    /// dissolve the corner triangle, attach a Plane3 as the blend face.
+    /// Mirrors fillet_edge_inner. Works on bodies with curved faces elsewhere
+    /// because it never executes a global boolean. Declines if cap topology
+    /// is not a simple single-face cap (multi-face Roof case falls back to
+    /// the boolean path).
+    #[allow(clippy::too_many_arguments)]
+    fn chamfer_edge_stitch(
+        &self,
+        edge: EdgeKey,
+        v0: crate::entity::VertexKey,
+        v1: crate::entity::VertexKey,
+        p0: keel_math::vec::Vec3,
+        t: keel_math::vec::Vec3,
+        face1: crate::entity::FaceKey,
+        face2: crate::entity::FaceKey,
+        n1: keel_math::vec::Vec3,
+        n2: keel_math::vec::Vec3,
+        u1: keel_math::vec::Vec3,
+        u2: keel_math::vec::Vec3,
+        d1: f64,
+        d2: f64,
+    ) -> Result<Body, TopoError> {
+        // Spring lines: parallel to the edge, offset into each support face.
+        let spring_a = Line3::new(p0 + u1 * d1, t)
+            .map_err(|_| TopoError::Precondition("chamfer: degenerate spring_a"))?;
+        let spring_b = Line3::new(p0 + u2 * d2, t)
+            .map_err(|_| TopoError::Precondition("chamfer: degenerate spring_b"))?;
+
+        let mut b = self.clone();
+
+        // Phase 1: imprint the setback lines on each support face.
+        let (spring_a_edge, strip1, f1k, aa, ab) =
+            b.imprint_spring_line(face1, edge, v0, v1, &spring_a, n1)?;
+        let (spring_b_edge, strip2, _f2k, ba, bb) =
+            b.imprint_spring_line(face2, edge, v0, v1, &spring_b, n2)?;
+
+        // Phase 2: split each cap face along the chamfer end line segment
+        // (spring_a endpoint -> spring_b endpoint at each edge end vertex).
+        // This is the degenerate-arc case: a straight line instead of a circle.
+        let split_cap = |b: &mut Body,
+                         v_corner: crate::entity::VertexKey,
+                         a_end: crate::entity::VertexKey,
+                         b_end: crate::entity::VertexKey|
+         -> Result<(), TopoError> {
+            let caps: Vec<crate::entity::FaceKey> = b
+                .faces_at_vertex(v_corner)
+                .into_iter()
+                .filter(|f| *f != strip1 && *f != strip2)
+                .collect();
+            let pa = b
+                .vertices
+                .get(a_end)
+                .map(|x| x.point)
+                .ok_or(TopoError::StaleKey)?;
+            let pb = b
+                .vertices
+                .get(b_end)
+                .map(|x| x.point)
+                .ok_or(TopoError::StaleKey)?;
+            let end_dir = (pb - pa)
+                .try_normalize()
+                .ok_or(TopoError::Precondition("chamfer: degenerate end line"))?;
+            let end_line = Curve3::Line(
+                Line3::new(pa, end_dir)
+                    .map_err(|_| TopoError::Precondition("chamfer: bad end line"))?,
+            );
+            match caps[..] {
+                [cap] => {
+                    b.split_blend_cap(cap, a_end, b_end, end_line)?;
+                    Ok(())
+                }
+                _ => Err(TopoError::Precondition(
+                    "chamfer: multi-face cap (boolean fallback handles this)",
+                )),
+            }
+        };
+        split_cap(&mut b, v0, aa, ba)?;
+        split_cap(&mut b, v1, ab, bb)?;
+
+        // Phase 3: dissolve the corner (same sequence as fillet_edge_inner).
+        b.kef(edge)?;
+        for (s_end, vk, t_end) in [(aa, v0, ba), (ab, v1, bb)] {
+            let stub = b
+                .edge_between(s_end, vk)
+                .ok_or(TopoError::Precondition("chamfer: no spring stub"))?;
+            b.kef(stub)?;
+            let spur = b
+                .edge_between(vk, t_end)
+                .ok_or(TopoError::Precondition("chamfer: no spur"))?;
+            b.kev(spur)?;
+        }
+
+        // Phase 4: attach the chamfer plane to the blend face.
+        // The blend face is the one adjacent to spring_a_edge that is NOT f1k.
+        let blend_face = b
+            .faces_around_edge(spring_a_edge)
+            .into_iter()
+            .find(|f| *f != f1k)
+            .ok_or(TopoError::Precondition("chamfer: no blend face"))?;
+
+        // Chamfer plane normal: the plane contains both spring lines (both
+        // parallel to t) and the cross section from spring_a to spring_b.
+        // Normal = (to_b cross t) where to_b = direction from spring_a foot
+        // to spring_b foot in the cross-section plane.
+        // For a convex edge this points OUTWARD from the corner (into the
+        // removed material), matching the outward-normal convention.
+        let sa_foot = p0 + u1 * d1;
+        let sb_foot = p0 + u2 * d2;
+        let to_b = (sb_foot - sa_foot)
+            .try_normalize()
+            .ok_or(TopoError::Precondition("chamfer: zero cross-section (d1==d2==0?)"))?;
+        // plane normal = to_b x t (outward from corner for a convex edge).
+        let plane_normal = to_b
+            .cross(t)
+            .try_normalize()
+            .ok_or(TopoError::Precondition("chamfer: degenerate plane normal"))?;
+        // Frame3::from_z(origin, z) constructs a right-handed frame with z
+        // as the plane normal (the surface convention for Plane3).
+        let frame = Frame3::from_z(sa_foot, plane_normal)
+            .map_err(|_| TopoError::Precondition("chamfer: bad plane frame"))?;
+
+        let convex = self.edge_is_convex(edge).unwrap_or(true);
+        // The outward normal of the chamfer face (for a convex edge) must
+        // point away from the body material -- in the same half-space as
+        // the sum of the two support face normals (the corner bisector).
+        // `to_b.cross(t)` may point inward if the edge's v0->v1 direction
+        // is reversed relative to the body orientation; detect that here and
+        // choose `sense` so that `sense_sign * plane_normal` is outward.
+        // For a convex edge outward = same side as (n1 + n2); for concave,
+        // the chamfer is a re-entrant fill and the face is still outward
+        // from the material (plane_normal should OPPOSE the corner bisector
+        // since the corner bisector points INTO the void for a concave edge).
+        let outward_test = plane_normal.dot(n1 + n2);
+        // For convex: outward_test > 0 means plane_normal IS outward -> sense = true.
+        // For concave: the bisector (n1+n2) for a re-entrant edge still points
+        // away from the solid center, so outward_test > 0 still means outward.
+        // In both cases: sense = (outward_test > 0).
+        let sense = outward_test > 0.0;
+        b.attach_face_surface(
+            blend_face,
+            SurfaceGeom::Analytic(Surface3::Plane(Plane3::new(frame))),
+            sense,
+        );
+        b.attach_edge_curve(spring_a_edge, Curve3::Line(spring_a), true);
+        b.attach_edge_curve(spring_b_edge, Curve3::Line(spring_b), true);
+
+        b.validate()
+            .map_err(|_| TopoError::Precondition("chamfer: stitch result invalid"))?;
+        // Volume-direction guard (DECLINE-never-WRONG): a convex chamfer
+        // REMOVES material; a concave one ADDS it.
+        if let (Ok(before), Ok(after)) = (self.mass_properties(), b.mass_properties()) {
+            let delta = after.volume - before.volume;
+            if if convex { delta > 1e-6 } else { delta < -1e-6 } {
+                return Err(TopoError::Precondition(
+                    "chamfer: stitch moved volume wrong direction (mis-stitch guard)",
+                ));
+            }
+        }
+        Ok(b)
+    }
+
+    /// Boolean-based chamfer fallback (original approach): subtract a
+    /// triangular-prism cutter. Used when the stitch path declines.
+    #[allow(clippy::too_many_arguments)]
+    fn chamfer_edge_boolean(
+        &self,
+        p0: keel_math::vec::Vec3,
+        len: f64,
+        t: keel_math::vec::Vec3,
+        bisect: keel_math::vec::Vec3,
+        u1: keel_math::vec::Vec3,
+        u2: keel_math::vec::Vec3,
+        d1: f64,
+        d2: f64,
+    ) -> Result<Body, TopoError> {
         let bb = self.bounding_box();
         let big = (bb.max - bb.min).norm() * 2.0 + 10.0;
         let margin = len * 0.5 + d1.max(d2) + 1e-3;
         let base = p0 - t * margin;
         let a = base + u1 * d1;
-        let b = base + u2 * d2;
+        let b_pt = base + u2 * d2;
         let c = base + bisect * big;
-        // Order the profile counterclockwise about the extrusion direction.
-        let profile = if (b - a).cross(c - a).dot(t) >= 0.0 {
-            vec![a, b, c]
+        let profile = if (b_pt - a).cross(c - a).dot(t) >= 0.0 {
+            vec![a, b_pt, c]
         } else {
-            vec![a, c, b]
+            vec![a, c, b_pt]
         };
         let dir = t * (len + 2.0 * margin);
-
         let mut cutter = Body::new();
         cutter
             .prism(&profile, dir)
             .map_err(|_| TopoError::Precondition("chamfer: bad cutting prism"))?;
         boolean(self, &cutter, BoolOp::Difference, 1e-7)
             .map(|r| r.body)
-            .map_err(|_| TopoError::Precondition("chamfer: cut failed"))
+            .map_err(|e| {
+                if std::env::var("KEEL_CHAMFER_DEBUG").is_ok() {
+                    eprintln!("[CHAMFER_DEBUG] boolean fallback failed: {:?}", e);
+                }
+                TopoError::Precondition("chamfer: cut failed")
+            })
     }
 }
 

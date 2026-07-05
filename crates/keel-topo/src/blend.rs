@@ -594,7 +594,7 @@ impl Body {
 
     /// All faces incident to a vertex (a face whose outer loop ends a fin
     /// at `v`).
-    fn faces_at_vertex(&self, v: crate::entity::VertexKey) -> Vec<crate::entity::FaceKey> {
+    pub(crate) fn faces_at_vertex(&self, v: crate::entity::VertexKey) -> Vec<crate::entity::FaceKey> {
         let mut out = Vec::new();
         for (fk, f) in self.faces.iter() {
             'face: for &lk in &f.loops {
@@ -621,7 +621,7 @@ impl Body {
     }
 
     /// The edge whose two bound vertices are exactly `{u, w}`, if any.
-    fn edge_between(
+    pub(crate) fn edge_between(
         &self,
         u: crate::entity::VertexKey,
         w: crate::entity::VertexKey,
@@ -777,7 +777,7 @@ impl Body {
     /// piece, attach the supplied end-arc curve, and return the new
     /// edge. Each blend engine keeps its own cap SELECTOR and ARC
     /// GEOMETRY (those genuinely differ); the topology skeleton is one.
-    fn split_blend_cap(
+    pub(crate) fn split_blend_cap(
         &mut self,
         cap: crate::entity::FaceKey,
         a_end: crate::entity::VertexKey,
@@ -826,7 +826,7 @@ impl Body {
     /// splitting the face. Returns (spring edge, strip face still carrying
     /// `sharp`, kept support face, spring vertex near va, near vb).
     #[allow(clippy::type_complexity)]
-    fn imprint_spring_line(
+    pub(crate) fn imprint_spring_line(
         &mut self,
         face: crate::entity::FaceKey,
         sharp: EdgeKey,
