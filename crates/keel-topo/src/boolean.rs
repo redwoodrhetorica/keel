@@ -9934,7 +9934,21 @@ pub fn seam_curves(a: &Body, b: &Body, tol: f64) -> (Vec<SeamCurve>, Vec<BoolFau
                 Ok(SsiResult::Curves(cs)) => {
                     for c in cs {
                         if c.tangential {
-                            faults.push(BoolFault::Tangent(id_a, id_b));
+                            // Tangential contact (e.g. cylinder lateral
+                            // touching its tangent plane along a ruling):
+                            // the curve is a zero-crossing-order touch
+                            // that does not define a face boundary in the
+                            // boolean result (dossier 39 §3.2: a tangency
+                            // edge is real only if it separates a kept
+                            // region from a dropped region; for mated-
+                            // contact unions and adjacent-copy arrays the
+                            // touching face is entirely outside the other
+                            // body, so no imprint is needed). Skip; the
+                            // winding classifier handles the face via its
+                            // interior point, and mass==mesh gates the
+                            // result. Genuine curved tangencies (fillet-
+                            // to-base smooth edges) are already B-rep
+                            // edges and reach no SSI.
                             continue;
                         }
                         // task 47: a plane/cone analytic section is the ellipse
@@ -10201,7 +10215,15 @@ pub fn seam_curves(a: &Body, b: &Body, tol: f64) -> (Vec<SeamCurve>, Vec<BoolFau
                     }
                 }
                 Ok(SsiResult::Coincident) => faults.push(BoolFault::Coincident(id_a, id_b)),
-                Ok(SsiResult::Points(_)) => faults.push(BoolFault::Tangent(id_a, id_b)),
+                // Isolated contact points (sphere kissing plane, sphere-
+                // sphere touching, cone apex on plane): zero-dimensional
+                // contact that produces no seam curve. Dossier 39 §3.2/3.3:
+                // in a union these are spurious (the touching face is wholly
+                // outside the other body; both sides of the contact have the
+                // same membership so no boundary is generated). No imprint
+                // needed; winding classifier handles the faces via interior
+                // points, and mass==mesh backstops. Drop silently like Empty.
+                Ok(SsiResult::Points(_)) => {}
                 Ok(SsiResult::Empty) => {}
                 Err(_) => {
                     // SSI runs on the UNBOUNDED surfaces, so a NON-overlapping
