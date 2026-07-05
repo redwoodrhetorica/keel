@@ -734,17 +734,22 @@ impl Body {
         let q = pt * 2.0 - p;
         // Split the seam line at P.
         let se = self.split_edge(crossed_edge, p)?;
+        // Find the loop that owns the crossed (now split) seam edge: it has
+        // exactly two fins ending at the split vertex.  Using loops.first()
+        // is WRONG when the seam belongs to an inner loop after a prior
+        // imprint added rings -- the outer loop has no fins there and we get
+        // 0 instead of 2.
         let lp = self
             .faces
             .get(face)
-            .and_then(|f| f.loops.first().copied())
-            .ok_or(TopoError::StaleKey)?;
-        let seam_fins = self.loop_fins_ending_at_vertex(lp, se.vertex);
-        if seam_fins.len() != 2 {
-            return Err(TopoError::Precondition(
+            .map(|f| f.loops.clone())
+            .ok_or(TopoError::StaleKey)?
+            .into_iter()
+            .find(|&l| self.loop_fins_ending_at_vertex(l, se.vertex).len() == 2)
+            .ok_or(TopoError::Precondition(
                 "crossing imprint: expected two seam fins at the crossing",
-            ));
-        }
+            ))?;
+        let seam_fins = self.loop_fins_ending_at_vertex(lp, se.vertex);
         let (fin_a, fin_b) = (seam_fins[0], seam_fins[1]);
         // Spur arc1 (P -> Q).
         let m = self.mev(MevSite::AfterFin(fin_a), q)?;
@@ -844,50 +849,128 @@ impl Body {
                 "double crossing: second crossing lost after first split",
             ))?;
         let v2 = self.split_seam_edge_at(e2, p2)?;
-        // 2. The between-crossings seam sub-arc: the edge bounded by exactly
-        //    {v1, v2}.
-        let mid_edge: EdgeKey = self
-            .edges
-            .iter()
-            .find(|(_, e)| {
-                (e.bounds.0 == v1 && e.bounds.1 == v2) || (e.bounds.0 == v2 && e.bounds.1 == v1)
-            })
-            .map(|(k, _)| k)
-            .ok_or(TopoError::Precondition(
-                "double crossing: no seam sub-arc between the crossings",
-            ))?;
-        let mid_fins: Vec<FinKey> = self
-            .edges
-            .get(mid_edge)
-            .map(|e| e.radial.clone())
-            .ok_or(TopoError::StaleKey)?;
-        if mid_fins.len() != 2 {
-            return Err(TopoError::Precondition(
-                "double crossing: seam sub-arc is not a slit",
-            ));
+        // 2. The between-crossings seam sub-arc: find the edge chain from v1
+        //    to v2 through the seam (radial-2 edges only).  The common case
+        //    is a single edge (v1,v2) directly.  When the seam was already
+        //    split by a PRIOR imprint there may be intermediate vertices, so
+        //    we BFS over radial-2 edges instead of searching for one direct
+        //    edge (the original code that raised "no seam sub-arc").
+        //
+        //    The chain gives us the TWO fins to use for split_face: for each
+        //    of the two fins of the FIRST chain edge incident to v1 (one
+        //    "forward" toward v2 in the loop, one "backward"), find the fin
+        //    before it in its loop (= prev) and walk the chain to find the
+        //    last fin in that direction (= fk for split_face(prev, fk)).
+        //
+        //    seam_edge_chain: BFS from `from` to `to` through radial-2 edges,
+        //    returning the chain of edges in order.  Returns None when no path
+        //    exists or path length > 32.
+        let seam_edge_chain = |body: &Self,
+                               from: crate::entity::VertexKey,
+                               to: crate::entity::VertexKey|
+         -> Option<Vec<crate::entity::EdgeKey>> {
+            if from == to {
+                return None;
+            }
+            // Adjacency: radial-2 edges incident to a vertex.
+            let slit_neighbors =
+                |v: crate::entity::VertexKey| -> Vec<(crate::entity::EdgeKey, crate::entity::VertexKey)> {
+                    body.edges
+                        .iter()
+                        .filter_map(|(ek, e)| {
+                            if e.radial.len() != 2 {
+                                return None;
+                            }
+                            if e.bounds.0 == v {
+                                Some((ek, e.bounds.1))
+                            } else if e.bounds.1 == v {
+                                Some((ek, e.bounds.0))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect()
+                };
+            // BFS (paths are short: at most a handful of seam splits).
+            let mut queue: std::collections::VecDeque<(crate::entity::VertexKey, Vec<crate::entity::EdgeKey>)> =
+                std::collections::VecDeque::new();
+            queue.push_back((from, Vec::new()));
+            let mut visited: Vec<crate::entity::VertexKey> = vec![from];
+            while let Some((cur, path)) = queue.pop_front() {
+                if path.len() > 32 {
+                    break;
+                }
+                for (ek, next_v) in slit_neighbors(cur) {
+                    if visited.contains(&next_v) {
+                        continue;
+                    }
+                    let mut new_path = path.clone();
+                    new_path.push(ek);
+                    if next_v == to {
+                        return Some(new_path);
+                    }
+                    visited.push(next_v);
+                    queue.push_back((next_v, new_path));
+                }
+            }
+            None
+        };
+        let chain = seam_edge_chain(self, v1, v2).ok_or(TopoError::Precondition(
+            "double crossing: no seam sub-arc between the crossings",
+        ))?;
+        // chain is ordered [e0, e1, ..., en] from v1 to v2.
+        //
+        // For the surgery we need two iterations (one per seam-side), exactly
+        // as the original code's `for fk in mid_fins`.  In each iteration we
+        // determine (prev, fk=last, vs, ve) LAZILY (after the prior split may
+        // have reshuffled loop membership), matching the original structure.
+        //
+        // The key pointers per direction:
+        //   v1→v2: start edge = chain[0], start vertex = v1.
+        //          "start_fin" = fin of chain[0] that ends AWAY from v1.
+        //          "last_fin"  = fin of chain[n] encountered by walking the
+        //                        loop forward from start_fin through chain[1..].
+        //   v2→v1: start edge = chain[n] (reversed), start vertex = v2.
+        //          Computed AFTER the v1→v2 split (the fin's loop pointer
+        //          reflects the new membership).
+        //
+        // `side_params` encodes both directions as (start_edge, start_v, ve,
+        // ordered_remaining_chain_edges) -- everything needed per iteration.
+        let chain_rev: Vec<crate::entity::EdgeKey> = chain.iter().copied().rev().collect();
+        let side_params: [(crate::entity::EdgeKey,  // start edge
+                           crate::entity::VertexKey, // start vertex (vs)
+                           crate::entity::VertexKey, // end vertex (ve)
+                           &[crate::entity::EdgeKey] // rest of chain after start edge
+                          ); 2] = [
+            (chain[0],     v1, v2, &chain[1..]),
+            (chain_rev[0], v2, v1, &chain_rev[1..]),
+        ];
+        // Check that both start edges are valid slits before any surgery.
+        for (ek, _, _, _) in &side_params {
+            if self.edges.get(*ek).map(|e| e.radial.len()) != Some(2) {
+                return Err(TopoError::Precondition(
+                    "double crossing: seam sub-arc is not a slit",
+                ));
+            }
         }
-        // Rim angles of the crossings, and the seam sub-arc's geometric
-        // midpoint (for the side test).
+        // Geometric midpoint for the side test: use the chord v1-v2
+        // projected to the surface.
         let ang = |p: Vec3| -> f64 {
             let w = p - rim.center;
             w.dot(rim.y_axis).atan2(w.dot(rim.x_axis))
         };
         let mid_pt = {
-            let e = self.edges.get(mid_edge).ok_or(TopoError::StaleKey)?;
-            let (a, b) = (
-                self.vertices
-                    .get(e.bounds.0)
-                    .map(|v| v.point)
-                    .ok_or(TopoError::StaleKey)?,
-                self.vertices
-                    .get(e.bounds.1)
-                    .map(|v| v.point)
-                    .ok_or(TopoError::StaleKey)?,
-            );
-            // The chord midpoint projected to the surface: on the seam arc
-            // for any sub-arc under half a turn (the crossing splits
-            // guarantee that).
-            let m = (a + b) * 0.5;
+            let pv1 = self
+                .vertices
+                .get(v1)
+                .map(|v| v.point)
+                .ok_or(TopoError::StaleKey)?;
+            let pv2 = self
+                .vertices
+                .get(v2)
+                .map(|v| v.point)
+                .ok_or(TopoError::StaleKey)?;
+            let m = (pv1 + pv2) * 0.5;
             match &surf {
                 keel_geom::surface::Surface3::Sphere(s) => {
                     let d = m - s.frame.origin;
@@ -910,22 +993,84 @@ impl Body {
                 _ => Vec3::new(0.0, 0.0, 0.0),
             }
         };
-        // 3. One split_face per mid-edge fin: cut off the 2-fin half-cap
-        //    [f, rim-arc]. The rim-arc HALF is chosen by the left-of-
-        //    traversal rule: the loop bounds its interior to the LEFT, so
-        //    the cut-off face's rim arc lies on the side n x t of the seam
-        //    (t = f's traversal direction at the seam midpoint). The two
-        //    fins traverse opposite ways, so the cuts take complementary
-        //    halves by construction.
+        // 3. One split_face per seam side: cut off the half-cap.
+        //    Computed LAZILY per iteration (after prior splits may have
+        //    changed loop membership):
+        //    - "start_fin" = fin of the side's first chain edge that moves
+        //      AWAY from vs (ends at the next vertex in the chain or ve).
+        //    - "prev" = the fin immediately before start_fin in its (current)
+        //      loop.
+        //    - "last" = start_fin walked forward through remaining chain edges
+        //      in the loop.
+        //    split_face(prev, last) cuts [seam-path + rim-arc] into new face.
         let mut rim_edges: Vec<EdgeKey> = Vec::new();
         let mut new_faces: Vec<FaceKey> = Vec::new();
-        for fk in mid_fins {
-            let fin = self.fins.get(fk).ok_or(TopoError::StaleKey)?;
-            let lp = fin.owner;
-            // f's traversal endpoints (start -> end).
-            let e = self.edges.get(fin.edge).ok_or(TopoError::StaleKey)?;
-            let (b0, b1) = e.bounds;
-            let (vs, ve) = if fin.forward { (b0, b1) } else { (b1, b0) };
+        for (start_ek, vs, ve, rest_chain) in &side_params {
+            let (vs, ve) = (*vs, *ve);
+            // (A) Find start_fin: fin of start_ek ending AWAY from vs.
+            let start_fin = self
+                .edges
+                .get(*start_ek)
+                .and_then(|e| {
+                    e.radial.iter().copied().find(|&fk| {
+                        self.fin_end_vertex(fk) != Some(vs)
+                    })
+                })
+                .ok_or(TopoError::Precondition(
+                    "double crossing: no seam fin away from start",
+                ))?;
+            // (B) Find prev lazily in start_fin's CURRENT loop.
+            let lp = self
+                .fins
+                .get(start_fin)
+                .map(|f| f.owner)
+                .ok_or(TopoError::StaleKey)?;
+            let entry = self
+                .loops
+                .get(lp)
+                .and_then(|l| l.fin)
+                .ok_or(TopoError::StaleKey)?;
+            let prev = {
+                let mut cur = entry;
+                let mut found = None;
+                loop {
+                    let nx = self
+                        .fins
+                        .get(cur)
+                        .map(|x| x.next)
+                        .ok_or(TopoError::StaleKey)?;
+                    if nx == start_fin {
+                        found = Some(cur);
+                        break;
+                    }
+                    cur = nx;
+                    if cur == entry {
+                        break;
+                    }
+                }
+                found.ok_or(TopoError::Precondition(
+                    "double crossing: start fin not in its loop",
+                ))?
+            };
+            // (C) Walk forward from start_fin through rest_chain to find last.
+            let fk = {
+                let mut cur = start_fin;
+                for &ce in *rest_chain {
+                    let nx = self
+                        .fins
+                        .get(cur)
+                        .map(|f| f.next)
+                        .ok_or(TopoError::StaleKey)?;
+                    if self.fins.get(nx).map(|f| f.edge) == Some(ce) {
+                        cur = nx;
+                    } else {
+                        return Err(TopoError::Precondition(
+                            "double crossing: chain does not follow loop",
+                        ));
+                    }
+                }
+                cur
+            };
             let ps = self
                 .vertices
                 .get(vs)
@@ -936,25 +1081,6 @@ impl Body {
                 .get(ve)
                 .map(|v| v.point)
                 .ok_or(TopoError::StaleKey)?;
-            // prev fin in the loop (the fin whose next is f).
-            let entry = self
-                .loops
-                .get(lp)
-                .and_then(|l| l.fin)
-                .ok_or(TopoError::StaleKey)?;
-            let mut prev = entry;
-            loop {
-                let nx = self.fins.get(prev).map(|x| x.next).ok_or(TopoError::StaleKey)?;
-                if nx == fk {
-                    break;
-                }
-                prev = nx;
-                if prev == entry {
-                    return Err(TopoError::Precondition(
-                        "double crossing: mid fin not in its loop",
-                    ));
-                }
-            }
             // Side test: interior on the LEFT of traversal.
             let n_out = outward_at(mid_pt);
             let t_dir = pe - ps;
