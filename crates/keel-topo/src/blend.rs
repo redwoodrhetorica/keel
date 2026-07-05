@@ -1919,10 +1919,39 @@ impl Body {
         let n2 = b
             .face_outward_normal(f2)
             .ok_or(TopoError::Precondition("fillet: face normal"))?;
-        let (spring_a_edge, strip1, f1k, aa, ab) =
-            b.imprint_spring_line(f1, edge, va_k, vb_k, &blend.spring_a, n1)?;
-        let (spring_b_edge, strip2, _f2k, ba, bb) =
-            b.imprint_spring_line(f2, edge, va_k, vb_k, &blend.spring_b, n2)?;
+        // Cliff-dispatch helper (dossier 56 / dossier 82 second wave): when
+        // imprint_spring_line returns "spring misses cap edge (overflow?)" on
+        // a STRAIGHT cap edge, the fillet radius exceeds the face width. For
+        // convex plane/plane edges this is the cliff scenario: dispatch to
+        // fillet_edge_cliff which trims the blend to the narrow face's far
+        // boundary edge instead of its spring line. The cliff itself enforces
+        // its own preconditions (both-faces-planar, convex, one-side-overflow)
+        // so we just try it and propagate its error if it also declines.
+        // DECLINE-never-WRONG: gate_blend_result still runs after cliff.
+        let spring_a_result =
+            b.imprint_spring_line(f1, edge, va_k, vb_k, &blend.spring_a, n1);
+        let (spring_a_edge, strip1, f1k, aa, ab) = match spring_a_result {
+            Ok(v) => v,
+            Err(TopoError::Precondition("fillet: spring misses cap edge (overflow?)"))
+                if convex =>
+            {
+                return self.fillet_edge_cliff(edge, radius);
+            }
+            Err(e) => return Err(e),
+        };
+        // Re-borrow b for the second spring; b may have been mutated by the
+        // first imprint, so if the second overflows we still fall back to self.
+        let spring_b_result =
+            b.imprint_spring_line(f2, edge, va_k, vb_k, &blend.spring_b, n2);
+        let (spring_b_edge, strip2, _f2k, ba, bb) = match spring_b_result {
+            Ok(v) => v,
+            Err(TopoError::Precondition("fillet: spring misses cap edge (overflow?)"))
+                if convex =>
+            {
+                return self.fillet_edge_cliff(edge, radius);
+            }
+            Err(e) => return Err(e),
+        };
         let _ = (p_a, p_b);
 
         // --- Phase 2: split each cap face along its end arc(s). ---
@@ -7225,11 +7254,11 @@ mod tests {
             b.fillet_edge_cliff(e, 0.8).is_err(),
             "cliff must refuse below the trigger"
         );
-        // Above the trigger: ordinary fillet declines, the cliff handles.
-        assert!(
-            b.fillet_edge(e, 1.25).is_err(),
-            "ordinary fillet must decline past the trigger"
-        );
+        // Above the trigger: fillet_edge now dispatches to cliff internally.
+        // Both fillet_edge and fillet_edge_cliff should produce equivalent
+        // results (same cliff geometry).
+        let cliff_via_fillet = b.fillet_edge(e, 1.25).expect("fillet must succeed via cliff dispatch");
+        assert!(cliff_via_fillet.validate().is_ok(), "cliff-via-fillet body invalid");
         let cliff = b.fillet_edge_cliff(e, 1.25).unwrap();
         assert!(cliff.validate().is_ok(), "cliff body invalid");
         // Exact oracle: removed = L (H W - Iseg), H = sqrt(2 r W - W^2),
@@ -7241,6 +7270,8 @@ mod tests {
         let want = 8.0 - l * (h * w - iseg);
         let v = cliff.mesh_volume();
         assert!((v - want).abs() < 0.02, "cliff volume {v} != exact {want}");
+        let v_via_fillet = cliff_via_fillet.mesh_volume();
+        assert!((v_via_fillet - want).abs() < 0.02, "cliff-via-fillet volume {v_via_fillet} != exact {want}");
         // Half-tangent signature: the cliff blend is tangent to ONE
         // support only, so full blend recognition finds nothing.
         assert!(
