@@ -26,7 +26,7 @@ use crate::body::TopoError;
 use crate::entity::{EdgeKey, FaceKey, FinKey, SurfaceGeom, VertexKey};
 use crate::lineage::Derivation;
 use keel_geom::curve::{Circle3, Curve3, Ellipse3, Line3};
-use keel_geom::surface::{Cylinder3, Frame3, Plane3, Surface3};
+use keel_geom::surface::{Cone3, Cylinder3, Frame3, Plane3, Surface3};
 use keel_math::transform::Transform3;
 use keel_math::vec::Vec3;
 
@@ -97,59 +97,78 @@ fn offset_analytic_surface(s: &Surface3, sense: bool, dist: f64) -> Option<Surfa
                 minor: nr,
             }))
         }
-        Surface3::Cone(_) => None,
+        Surface3::Cone(c) => {
+            // The cone's outward normal makes angle `half_angle` with the
+            // equatorial plane, so displacing by `dist` along the outward normal
+            // moves the equatorial radius by `dist / cos(half_angle)`.
+            // The axis direction and half-angle are invariant (offset of a cone
+            // is a coaxial cone of the same apex angle).
+            let signed_dist = if sense { dist } else { -dist };
+            let nr = c.radius + signed_dist / c.half_angle.cos();
+            if !(nr.is_finite() && nr > 1e-9) {
+                return None;
+            }
+            Some(Surface3::Cone(Cone3 {
+                frame: c.frame.clone(),
+                radius: nr,
+                half_angle: c.half_angle,
+            }))
+        }
     }
 }
 
-/// Solve for the single point lying on all three analytic surfaces,
-/// from `init` (the pre-offset corner -- always a close seed because the
-/// offset is small relative to the feature size). Each surface
-/// contributes its signed `implicit` as a residual and its
-/// `implicit_gradient` as a Jacobian row.
+/// Solve for the point (uniquely determined, least-squares, or on an
+/// intersection curve) lying on all N analytic surfaces, starting from
+/// `init` (the pre-offset corner).
 ///
-/// Levenberg-Marquardt on the normal equations `(J^T J + lambda I) dx =
-/// -J^T f`: damping makes the step well-defined even where the plain
-/// Jacobian is RANK-DEFICIENT, which happens at a perfectly valid corner
-/// whose seed sits on a mutual tangency (e.g. the inner top corner of a
-/// filleted box, where the top plane and both fillet cylinders share a
-/// vertical normal at the pre-offset vertex). The damping is annealed as
-/// the residual falls, so near the root the step is full Gauss-Newton and
-/// convergence stays quadratic. Returns `None` only if it fails to drive
-/// the residual to zero (no transversal meet) -- never a guessed point
-/// (the DECLINE-never-WRONG contract; the boolean difference's mass==mesh
-/// post-check is the backstop).
-fn solve_three_surfaces(s0: &Surface3, s1: &Surface3, s2: &Surface3, init: Vec3) -> Option<Vec3> {
-    let resid = |p: Vec3| Vec3::new(s0.implicit(p), s1.implicit(p), s2.implicit(p));
-    // Quadric implicits are in SQUARED units, so |f| scales as size^2;
-    // normalize the convergence/step gates by the working size.
+/// Uses Levenberg-Marquardt on the normal equations `(J^T J + lambda I)
+/// dx = -J^T f`, where J is the Nx3 Jacobian of surface implicits.
+/// J^T J is always 3x3, so the method works for any N >= 2:
+///
+///   N == 2: underdetermined (two surfaces intersect in a curve); LM
+///     finds the minimum-norm step and converges to the closest point
+///     on that curve to `init`. Correct for 2-valent cylinder seam
+///     vertices (lateral face + cap plane -> the offset circle point
+///     nearest the original seam).
+///   N == 3: square system; identical to the old three-surface solver.
+///   N >= 4: overdetermined; LM finds the least-squares fit. Returns
+///     `None` if the residual cannot be driven to near-zero (the
+///     surfaces are inconsistent and the vertex cannot be solved).
+///
+/// Returns `None` only if it fails to drive all residuals to zero
+/// (DECLINE-never-WRONG contract; the downstream mass==mesh post-check
+/// is the backstop).
+fn solve_n_surfaces(surfs: &[&Surface3], init: Vec3) -> Option<Vec3> {
+    debug_assert!(surfs.len() >= 2, "need at least 2 surfaces");
     let scale = 1.0 + init.norm();
     let mut p = init;
     let mut lambda = 1e-3;
-    let mut prev_cost = resid(p).norm_sq();
+    let cost_at = |q: Vec3| -> f64 { surfs.iter().map(|s| s.implicit(q).powi(2)).sum() };
+    let mut prev_cost = cost_at(p);
     for _ in 0..200 {
-        let f = resid(p);
-        let g0 = s0.implicit_gradient(p);
-        let g1 = s1.implicit_gradient(p);
-        let g2 = s2.implicit_gradient(p);
-        // Normal equations: A = J^T J (+ lambda I), rhs b = -J^T f, where
-        // J rows are g0,g1,g2. J^T J = sum g_i (x) g_i (outer products).
-        let jtf = g0 * f.x + g1 * f.y + g2 * f.z; // J^T f
-        // Build symmetric 3x3 A = sum g_i g_i^T + lambda I, as rows.
-        let outer = |g: Vec3| {
-            [
-                Vec3::new(g.x * g.x, g.x * g.y, g.x * g.z),
-                Vec3::new(g.y * g.x, g.y * g.y, g.y * g.z),
-                Vec3::new(g.z * g.x, g.z * g.y, g.z * g.z),
-            ]
-        };
-        let (a0, a1, a2) = (outer(g0), outer(g1), outer(g2));
-        let mut row0 = a0[0] + a1[0] + a2[0];
-        let mut row1 = a0[1] + a1[1] + a2[1];
-        let mut row2 = a0[2] + a1[2] + a2[2];
-        row0.x += lambda;
-        row1.y += lambda;
-        row2.z += lambda;
-        // Solve A dx = -jtf by Cramer's rule.
+        // Accumulate J^T f and J^T J (3x3) over all surfaces.
+        let mut jtf = Vec3::ZERO;
+        let mut a00 = 0.0_f64;
+        let mut a01 = 0.0_f64;
+        let mut a02 = 0.0_f64;
+        let mut a11 = 0.0_f64;
+        let mut a12 = 0.0_f64;
+        let mut a22 = 0.0_f64;
+        for s in surfs.iter() {
+            let fi = s.implicit(p);
+            let gi = s.implicit_gradient(p);
+            jtf = jtf + gi * fi;
+            a00 += gi.x * gi.x;
+            a01 += gi.x * gi.y;
+            a02 += gi.x * gi.z;
+            a11 += gi.y * gi.y;
+            a12 += gi.y * gi.z;
+            a22 += gi.z * gi.z;
+        }
+        // J^T J + lambda * I, as row vectors for Cramer.
+        let row0 = Vec3::new(a00 + lambda, a01, a02);
+        let row1 = Vec3::new(a01, a11 + lambda, a12);
+        let row2 = Vec3::new(a02, a12, a22 + lambda);
         let det = row0.dot(row1.cross(row2));
         if det.abs() < 1e-30 {
             lambda *= 10.0;
@@ -166,9 +185,8 @@ fn solve_three_surfaces(s0: &Surface3, s1: &Surface3, s2: &Surface3, init: Vec3)
             return None;
         }
         let p_new = p + dx;
-        let cost = resid(p_new).norm_sq();
+        let cost = cost_at(p_new);
         if cost < prev_cost {
-            // Accept; relax damping toward Gauss-Newton.
             p = p_new;
             prev_cost = cost;
             lambda = (lambda * 0.5).max(1e-12);
@@ -176,18 +194,18 @@ fn solve_three_surfaces(s0: &Surface3, s1: &Surface3, s2: &Surface3, init: Vec3)
                 break;
             }
         } else {
-            // Reject; tighten damping and retry from the same point.
             lambda *= 4.0;
             if lambda > 1e12 {
                 break;
             }
         }
     }
-    let res = {
-        let f = resid(p);
-        f.x.abs().max(f.y.abs()).max(f.z.abs())
-    };
-    if res <= 1e-7 * scale * scale && p.is_finite() {
+    // Convergence: every surface implicit must be near zero.
+    let max_res: f64 = surfs
+        .iter()
+        .map(|s| s.implicit(p).abs())
+        .fold(0.0_f64, f64::max);
+    if max_res <= 1e-7 * scale * scale && p.is_finite() {
         Some(p)
     } else {
         None
@@ -678,21 +696,25 @@ impl Body {
     ///
     /// PLANES offset by translation, CYLINDERS / SPHERES / TORI by their
     /// principal radius (the curved-fillet rung that lets a filleted box be
-    /// shelled: the extrude->fillet->`hollow` workflow). The corner solve is
-    /// a damped Newton on the three surfaces' signed implicits (the planar
-    /// three-plane meet is its linear special case), so plane/plane/plane,
-    /// plane/plane/cylinder and plane/cylinder/cylinder corners are all
-    /// handled uniformly. Edge carriers are recomputed on the offset
-    /// surfaces (lines through the moved endpoints; cap circles at the new
-    /// radius; bicylinder ellipses scaled by the radius ratio), preserving
-    /// each arc's recorded `arc_sweep` (orientation/angles are invariant
-    /// under a concentric radial scale).
+    /// shelled: the extrude->fillet->`hollow` workflow). Corner vertices are
+    /// re-solved by Levenberg-Marquardt on the N incident offset surfaces'
+    /// implicits, so any vertex valence is handled:
+    ///   2-valent (cylinder seam endpoint): LM finds the nearest point on
+    ///     the two-surface intersection curve to the original seam vertex;
+    ///   3-valent (standard box/fillet corner): square system, unique;
+    ///   4+-valent (T-junction after boolean/mirror): least-squares fit.
+    /// Edge carriers are recomputed on the offset surfaces (lines through
+    /// the moved endpoints; cap circles at the new radius; bicylinder
+    /// ellipses scaled by the radius ratio), preserving each arc's recorded
+    /// `arc_sweep` (orientation/angles are invariant under a concentric
+    /// radial scale). Supported face surfaces: plane, cylinder, sphere,
+    /// torus, and cone (offset of a cone is a coaxial cone of the same
+    /// half-angle; NURBS remains a follow-up).
     ///
-    /// DECLINE-never-WRONG: a face whose surface class the offset does not
-    /// model (cone, NURBS, or a radius that would collapse), a non-3-valent
-    /// corner, or a corner whose three offset surfaces do not meet
-    /// transversally all return `Err` -- and the caller (`hollow`) additionally
-    /// gates on the boolean difference's mass==mesh post-condition.
+    /// DECLINE-never-WRONG: a NURBS face, a degenerate offset radius
+    /// (surface would collapse), a vertex with < 2 incident faces, or a
+    /// corner whose offset surfaces do not meet all return `Err` -- and
+    /// the caller (`hollow`) additionally gates on mass==mesh.
     pub(crate) fn offset_body_with(
         &mut self,
         dist: impl Fn(FaceKey) -> f64,
@@ -721,8 +743,16 @@ impl Body {
                 .ok_or(TopoError::Precondition("offset_body: unsupported face surface"))?;
             surfs.insert(f, (ns, sense));
         }
-        // Re-solve every vertex as the meet of its three incident offset
-        // surfaces (Newton seeded at the pre-offset corner).
+        // Re-solve every vertex as the meet of its incident offset surfaces
+        // (LM seeded at the pre-offset corner). Works for any valence:
+        //   2-valent (e.g. cylinder seam endpoint): two surfaces constrain
+        //     the vertex to a curve; LM finds the nearest point on that
+        //     curve to the seed (the correct offset seam position).
+        //   3-valent (standard box/fillet corner): square system, unique.
+        //   4+-valent (T-junction after boolean/mirror): overdetermined;
+        //     LM finds the least-squares fit, declines if inconsistent.
+        // A vertex with fewer than 2 incident face-surface pairs cannot be
+        // constrained; decline it.
         let vkeys: Vec<VertexKey> = self.vertices.iter().map(|(k, _)| k).collect();
         let mut moves: Vec<(VertexKey, Vec3)> = Vec::new();
         for v in vkeys {
@@ -734,17 +764,13 @@ impl Body {
                     }
                 }
             }
-            if faces.len() != 3 {
+            if faces.len() < 2 {
                 return Err(TopoError::Precondition("offset_body: non-simple vertex"));
             }
             let init = self.vertices.get(v).ok_or(TopoError::StaleKey)?.point;
-            let p = solve_three_surfaces(
-                &surfs[&faces[0]].0,
-                &surfs[&faces[1]].0,
-                &surfs[&faces[2]].0,
-                init,
-            )
-            .ok_or(TopoError::Precondition("offset_body: degenerate corner"))?;
+            let surf_refs: Vec<&Surface3> = faces.iter().map(|f| &surfs[f].0).collect();
+            let p = solve_n_surfaces(&surf_refs, init)
+                .ok_or(TopoError::Precondition("offset_body: degenerate corner"))?;
             moves.push((v, p));
         }
         for &(v, p) in &moves {

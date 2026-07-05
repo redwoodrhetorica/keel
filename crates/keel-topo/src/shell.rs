@@ -59,16 +59,15 @@ impl Body {
     /// re-intersection is needed), falling back to a boolean difference if
     /// that precondition or the mass==mesh gate is not met.
     ///
-    /// Scope: convex solids whose faces are planes OR cylinders/spheres/tori
-    /// with 3-valent corners -- so a box carrying cylindrical FILLET faces
-    /// shells (the extrude->fillet->shell workflow), not just an all-planar
-    /// box/prism. `offset_body_with` declines faces it cannot offset (cones,
-    /// NURBS), non-3-valent corners, and corners whose offset surfaces do not
-    /// meet, so hollow declines honestly there (concave and higher-valence
-    /// shells remain a follow-up). Errors if `t <= 0` or `t` is so large the
-    /// inner shell collapses past the medial axis (the containment
-    /// precondition + mass==mesh post-condition reject the degenerate inner
-    /// body).
+    /// Scope: solids whose faces are planes, cylinders, spheres, tori, or
+    /// CONE faces (e.g. chamfered cap rims), with any vertex valence >= 2.
+    /// So a box carrying cylindrical FILLET faces shells (extrude->fillet->
+    /// shell workflow), a cylinder cap-rim chamfer shells, and cylinder seam
+    /// vertices (2-valent) are solved correctly. NURBS faces remain a
+    /// follow-up. `offset_body_with` declines NURBS faces, degenerate
+    /// offsets (radius collapses), and corners whose offset surfaces do not
+    /// meet; hollow declines honestly in those cases. Errors if `t <= 0` or
+    /// `t` is so large the inner shell collapses past the medial axis.
     pub fn hollow(&self, t: f64) -> Result<Body, TopoError> {
         if t <= 0.0 || !t.is_finite() {
             return Err(TopoError::Precondition("hollow: thickness must be > 0"));
@@ -244,6 +243,106 @@ impl Body {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Build a cylinder (r=10, h=20) and chamfer its top-circle cap rim
+    /// (the plane-cylinder edge), producing a cone-frustum bevel face.
+    /// Then hollow the chamfered cylinder.  Before the cone-offset fix
+    /// `offset_body_with` returned "unsupported face surface" immediately;
+    /// after the fix it must attempt the shell and either pass (if geometry
+    /// is consistent) or decline with a downstream reason.
+    ///
+    /// The cylinder cap-rim chamfer is the canonical cone-face generator
+    /// (blend.rs `chamfer_cap_rim` / `blend_chamfer_cone_for_edge`).
+    #[test]
+    fn hollow_chamfered_cylinder_cap_has_cone_face() {
+        use keel_geom::surface::Frame3;
+        use keel_math::vec::Vec3;
+        let mut b = Body::new();
+        b.cylinder(
+            Frame3::from_z(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0)).unwrap(),
+            10.0,
+            20.0,
+        )
+        .unwrap();
+        // Find the top circle edge (between lateral cylinder and top cap).
+        let top_circle = b
+            .edge_keys()
+            .into_iter()
+            .filter(|&e| b.faces_around_edge(e).len() == 2)
+            .find(|&e| {
+                // The top circle edge has both incident vertices near z=20.
+                let Some(ed) = b.edge(e) else { return false };
+                let (v0, v1) = ed.bounds;
+                let (Some(p0), Some(p1)) =
+                    (b.vertex(v0).map(|v| v.point), b.vertex(v1).map(|v| v.point))
+                else {
+                    return false;
+                };
+                (p0.z - 20.0).abs() < 0.01 && (p1.z - 20.0).abs() < 0.01
+            })
+            .expect("top circle edge");
+        // chamfer_edge dispatches to chamfer_cap_rim for plane-cylinder edges,
+        // which builds a cone-frustum ring (Cone3 face).
+        let chamfered = b.chamfer_edge(top_circle, 2.0).expect("cap-rim chamfer");
+        let has_cone = chamfered.face_keys().iter().any(|&f| {
+            matches!(chamfered.face_surface3(f), Some(keel_geom::surface::Surface3::Cone(_)))
+        });
+        assert!(has_cone, "cap-rim chamfer must produce a Cone3 face");
+        // Wall 1.0 << r=10: the offset should succeed or decline downstream
+        // (never "unsupported face surface").
+        match chamfered.hollow(1.0) {
+            Ok(shell) => {
+                assert!(shell.validate().is_ok(), "chamfered-cyl shell invalid");
+                let mass = shell.mass_properties().unwrap().volume;
+                assert!(mass > 0.0, "shell volume must be positive");
+            }
+            Err(e) => {
+                // A downstream decline (degenerate corner, assembly failed) is
+                // acceptable; "unsupported face surface" is the regression.
+                let msg = format!("{e:?}");
+                assert!(
+                    !msg.contains("unsupported face surface"),
+                    "regression: cone face declined before offset attempt: {msg}"
+                );
+            }
+        }
+    }
+
+    /// A cylinder (r=10, h=20) hollow-pierced through its bottom cap produces
+    /// an open tube.  The cylinder seam vertices are 2-valent (only 2 incident
+    /// face-surface pairs), which previously triggered "non-simple vertex".
+    /// After the N-surface solver fix the seam vertices are solved as the
+    /// nearest point on the offset-cylinder / offset-cap intersection circle.
+    #[test]
+    fn hollow_pierce_cylinder_two_valent_seam() {
+        use keel_geom::surface::Frame3;
+        use keel_math::vec::Vec3;
+        let mut b = Body::new();
+        b.cylinder(
+            Frame3::from_z(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0)).unwrap(),
+            10.0,
+            20.0,
+        )
+        .unwrap();
+        // Pierce the bottom cap (at z = 0): pick the face nearest z=0.
+        let bottom = b
+            .face_keys()
+            .into_iter()
+            .find(|&f| {
+                matches!(b.face_surface3(f), Some(keel_geom::surface::Surface3::Plane(_)))
+                    && b.face_interior_point(f)
+                        .map(|p| p.z < 0.5)
+                        .unwrap_or(false)
+            })
+            .expect("bottom cap");
+        // Wall 2.0 << r=10 so the seam vertices are well within the offset.
+        let shell = b
+            .hollow_pierce(2.0, |f| f == bottom)
+            .expect("hollow_pierce cylinder (2-valent seam vertex)");
+        assert!(shell.validate().is_ok(), "pierced cylinder shell invalid");
+        let mass = shell.mass_properties().unwrap().volume;
+        assert!(mass.is_finite() && mass > 0.0, "shell volume must be positive");
+    }
 
     #[test]
     fn prism_cw_base_is_consistent() {
