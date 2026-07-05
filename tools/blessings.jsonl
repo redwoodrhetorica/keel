@@ -3,3 +3,4 @@
 {"sha": "32a7f51", "date": "2026-07-03T15:00:54-07:00", "wrong_s1": 0, "wrong_s2": 0, "blessed": true, "per_op": 31.0937, "dirs": ["soak-e1", "soak-e2"]}
 {"sha": "1a8c081", "date": "2026-07-03T17:46:52-07:00", "wrong_s1": 0, "wrong_s2": 0, "blessed": true, "per_op": 31.0824, "dirs": ["soak-f1", "soak-f2"]}
 {"sha": "b6abea8", "date": "2026-07-04T06:55:05-07:00", "wrong_s1": 0, "wrong_s2": 0, "blessed": true, "per_op": 31.0876, "dirs": ["soak-h1", "soak-h2"]}
+{"sha": "0e73896", "date": "2026-07-05T02:40:04-07:00", "wrong_s1": 0, "wrong_s2": 0, "blessed": true, "per_op": 33.9061, "dirs": ["soak-j1", "soak-j2"]}
