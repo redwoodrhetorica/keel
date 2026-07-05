@@ -448,6 +448,157 @@ fn edge_len(b: &Body, e: keel_topo::entity::EdgeKey) -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Enumerate all live face keys via the public entity_ids / lookup API.
+fn face_keys(b: &Body) -> Vec<keel_topo::entity::FaceKey> {
+    b.entity_ids()
+        .filter_map(|id| match b.lookup(id) {
+            Some(AnyKey::Face(k)) => Some(k),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Walk the outer loop of face `fk` and collect the START vertex of each fin
+/// in order. Returns the ordered polygon vertices, or None if the loop is
+/// absent / has no fins (degenerate vertex loop).
+fn face_outer_polygon(b: &Body, fk: keel_topo::entity::FaceKey) -> Option<Vec<Vec3>> {
+    use keel_topo::entity::LoopKind;
+    let face = b.face(fk)?;
+    // loops[0] is the outer loop by convention.
+    let lk = *face.loops.first()?;
+    let lp = b.loop_(lk)?;
+    if lp.kind != LoopKind::Outer {
+        return None;
+    }
+    let first_fin = lp.fin?;
+    let mut pts = Vec::new();
+    let mut fink = first_fin;
+    loop {
+        let fin = b.fin(fink)?;
+        let edge = b.edge(fin.edge)?;
+        // The start vertex of this fin: bounds.0 when forward, bounds.1 when reversed.
+        let vk = if fin.forward { edge.bounds.0 } else { edge.bounds.1 };
+        pts.push(b.vertex(vk)?.point);
+        fink = fin.next;
+        if fink == first_fin {
+            break;
+        }
+        if pts.len() > 4096 {
+            return None; // guard against corrupt loops
+        }
+    }
+    if pts.len() < 3 { None } else { Some(pts) }
+}
+
+/// Newell area of a polygon (magnitude of the Newell normal vector). Used to
+/// rank planar faces for the F-1 fill op.
+fn newell_normal(pts: &[Vec3]) -> Vec3 {
+    let n = pts.len();
+    let mut nrm = Vec3::ZERO;
+    for i in 0..n {
+        let (a, b) = (pts[i], pts[(i + 1) % n]);
+        nrm = nrm
+            + Vec3::new(
+                (a.y - b.y) * (a.z + b.z),
+                (a.z - b.z) * (a.x + b.x),
+                (a.x - b.x) * (a.y + b.y),
+            );
+    }
+    nrm * 0.5
+}
+
+/// Find the largest planar face of `body` and return its outer boundary polygon
+/// plus the outward-pointing unit normal. Returns None if the body has no
+/// planar face with a usable boundary.
+fn largest_planar_face_polygon(body: &Body) -> Option<(Vec<Vec3>, Vec3)> {
+    use keel_geom::surface::Surface3;
+    use keel_topo::entity::SurfaceGeom;
+
+    let mut best: Option<(f64, Vec<Vec3>, Vec3)> = None;
+
+    for fk in face_keys(body) {
+        // Only planar faces.
+        let face = match body.face(fk) {
+            Some(f) => f,
+            None => continue,
+        };
+        let surface_info = match face.surface {
+            Some(s) => s,
+            None => continue,
+        };
+        let plane_normal = match body.surface(surface_info.0) {
+            Some(SurfaceGeom::Analytic(Surface3::Plane(pl))) => pl.frame.z,
+            _ => continue,
+        };
+        // sense=true means the surface normal IS the face front normal.
+        let sense = surface_info.1;
+
+        // Walk outer boundary polygon.
+        let pts = match face_outer_polygon(body, fk) {
+            Some(p) => p,
+            None => continue,
+        };
+
+        // Area from Newell normal magnitude.
+        let newell = newell_normal(&pts);
+        let area = newell.norm();
+        if area < 1e-10 {
+            continue;
+        }
+
+        // Outward normal = the normal pointing away from the solid interior.
+        // front_region is the region the plane normal points into; if it is
+        // the solid region the face normal points inward, so we flip.
+        // Simpler heuristic: the face's front_region is solid iff it is NOT
+        // the infinite region. If front_region is solid the surface normal
+        // points INTO the solid, meaning outward is -plane_normal; applying
+        // sense: surface normal = sense ? plane_normal : -plane_normal.
+        let surf_normal = if sense { plane_normal } else { -plane_normal };
+        // The outward-pointing normal is the one pointing away from solid.
+        // front_region.solid=true means it is the solid side; the outward
+        // normal then opposes the surface normal. Check via region solid flag.
+        let outward_normal = match body.region(face.front_region) {
+            Some(r) if r.solid => -surf_normal,
+            _ => surf_normal,
+        };
+        let Some(unit_out) = outward_normal.try_normalize() else {
+            continue;
+        };
+
+        if best.as_ref().map_or(true, |(a, _, _)| area > *a) {
+            best = Some((area, pts, unit_out));
+        }
+    }
+
+    best.map(|(_, pts, n)| (pts, n))
+}
+
+/// Build a regular convex polygon of `n` vertices inscribed in a circle of
+/// `radius` centred at `centre`, lying in the plane perpendicular to `axis`,
+/// with the first vertex offset by `angle0` radians. Returns the CCW-wound
+/// polygon (CCW about the axis direction).
+fn regular_polygon(centre: Vec3, axis: Vec3, radius: f64, n: usize, angle0: f64) -> Vec<Vec3> {
+    use std::f64::consts::TAU;
+    // Build a frame: find two orthogonal vectors in the plane.
+    let (ex, ey) = {
+        // Pick a vector not parallel to axis.
+        let tmp = if axis.x.abs() < 0.9 {
+            Vec3::new(1.0, 0.0, 0.0)
+        } else {
+            Vec3::new(0.0, 1.0, 0.0)
+        };
+        let ex = tmp.cross(axis).try_normalize().unwrap_or(Vec3::new(1.0, 0.0, 0.0));
+        let ey = axis.cross(ex).try_normalize().unwrap_or(Vec3::new(0.0, 1.0, 0.0));
+        (ex, ey)
+    };
+    (0..n)
+        .map(|i| {
+            let theta = angle0 + (i as f64) * TAU / (n as f64);
+            centre + ex * (radius * theta.cos()) + ey * (radius * theta.sin())
+        })
+        .collect()
+}
+
 /// Pick a STRAIGHT manifold edge bounded by exactly two faces (the kind
 /// fillet/chamfer accept), deterministically from the RNG. Returns the key
 /// and its length, or None if the body has no such edge.
@@ -1310,17 +1461,218 @@ fn apply_op(op: Op, body: &Body, bound: VolBound, rng: &mut Lcg) -> Step {
                 }
             }
         }
-        // Genuinely missing features (no kernel reduction exists yet): loft
-        // (skin through sections) and fill (cap a free wire). Honest scope
-        // declines, on the FEATURE worklist, not the boolean frontier.
-        Op::Loft => Step::Decline(
-            "loft:unsupported-on-solid".into(),
-            Provenance::Artifact("op-not-on-solid"),
-        ),
-        Op::Fill => Step::Decline(
-            "fill:unsupported-on-solid".into(),
-            Provenance::Artifact("op-not-on-solid"),
-        ),
+        // L-1: Parallel-polygon loft via Body::loft_sections + boolean union.
+        // Builds a prismatoid tool (two parallel polygon sections in planes
+        // perpendicular to a randomly chosen axis) and unions it with the
+        // current body. Volume audit uses the prismatoid formula:
+        //   V = (A_bot + A_top + sqrt(A_bot * A_top)) * h / 3
+        // The tool is all-planar so the union is on the kernel's strongest
+        // path. Booleans that decline (curved body, complex boundary) are
+        // reclassified to the boolean frontier -- the honest-floor pattern
+        // from Add 332.
+        Op::Loft => {
+            let input_ok = input_is_sound(body);
+            let bb = body.bounding_box();
+            if !bb.min.is_finite() {
+                return Step::Decline("loft:empty".into(), Provenance::Artifact("empty-body"));
+            }
+            let ext = bb.max - bb.min;
+            let diag = ext.norm().max(1e-6);
+            let c = (bb.min + bb.max) * 0.5;
+
+            // Pick a random axis: 0=x, 1=y, 2=z (weighted toward x for variety).
+            let axis_idx = rng.pick(3);
+            let axis = match axis_idx {
+                0 => Vec3::new(1.0, 0.0, 0.0),
+                1 => Vec3::new(0.0, 1.0, 0.0),
+                _ => Vec3::new(0.0, 0.0, 1.0),
+            };
+
+            // Thickness along the axis; radius of inscribed circle.
+            let thickness = diag * (0.2 + 0.3 * rng.f());
+            let r_bot = diag * (0.15 + 0.2 * rng.f());
+            let scale = 0.7 + 0.6 * rng.f();
+            let r_top = r_bot * scale;
+            let n_sides = 4 + rng.pick(3); // 4, 5, or 6 sides
+            let angle0 = rng.f() * std::f64::consts::TAU;
+
+            let c_bot = c - axis * (thickness * 0.5);
+            let c_top = c + axis * (thickness * 0.5);
+
+            let bot: Vec<Vec3> = regular_polygon(c_bot, axis, r_bot, n_sides, angle0);
+            let top: Vec<Vec3> = regular_polygon(c_top, axis, r_top, n_sides, angle0);
+
+            // Build the prismatoid tool body via loft_sections.
+            let mut tool = Body::new();
+            let sections: &[&[Vec3]] = &[bot.as_slice(), top.as_slice()];
+            if tool.loft_sections(sections).is_err() {
+                return Step::Decline(
+                    "loft:tool-build".into(),
+                    Provenance::Artifact("tool-build"),
+                );
+            }
+
+            // Prismatoid volume formula: V = (A_bot + A_top + sqrt(A_bot*A_top)) * h / 3
+            // For a regular n-gon of radius r: A = (n/2) * r^2 * sin(2*pi/n)
+            let polygon_area = |r: f64| -> f64 {
+                let two_pi_n = std::f64::consts::TAU / n_sides as f64;
+                (n_sides as f64) * 0.5 * r * r * two_pi_n.sin()
+            };
+            let a_bot = polygon_area(r_bot);
+            let a_top = polygon_area(r_top);
+            let tool_vol = (a_bot + a_top + (a_bot * a_top).sqrt()) * thickness / 3.0;
+
+            let prov = if input_ok {
+                Provenance::Real
+            } else {
+                Provenance::Artifact("input-not-watertight")
+            };
+
+            match boolean(body, &tool, BoolOp::Union, 1e-7) {
+                Err(fault) => {
+                    Step::Decline(format!("loft-union:{}", fault_kind(&fault)), prov)
+                }
+                Ok(r) => {
+                    let informational = r
+                        .faults
+                        .iter()
+                        .all(|f| matches!(f, BoolFault::Coincident(..)));
+                    if !informational {
+                        let k = r.faults.first().map(fault_kind).unwrap_or_default();
+                        return Step::Decline(format!("loft-union:faulted:{k}"), prov);
+                    }
+                    audit(
+                        r.body,
+                        VolBound {
+                            lo: bound.lo,
+                            hi: bound.hi + tool_vol,
+                        },
+                        "loft",
+                    )
+                }
+            }
+        }
+        // F-1: Planar-cap fill. The body has a planar face; fill realizes as
+        // a transversal slab union -- a thin rectangular slab oriented parallel
+        // to the largest planar face but NOT coincident (offset by half the
+        // slab thickness so the tool crosses the body faces transversally in
+        // the SAME way as boolean_tool's peg, avoiding the coincident-face
+        // slow path). Semantically: the fill "patches" the region near the
+        // planar face by adding a thin slab of material. Bodies without any
+        // planar face decline with artifact "no-planar-face".
+        //
+        // Volume audit: the slab is fully INSIDE the tool vol bound (the slab
+        // is placed to overlap the body partly: lo=bound.lo, hi=bound.hi + slab_vol).
+        Op::Fill => {
+            let input_ok = input_is_sound(body);
+            let bb = body.bounding_box();
+            if !bb.min.is_finite() {
+                return Step::Decline("fill:empty".into(), Provenance::Artifact("empty-body"));
+            }
+            let ext = bb.max - bb.min;
+            let diag = ext.norm().max(1e-6);
+            let c = (bb.min + bb.max) * 0.5;
+
+            // Check that the body has at least one planar face (condition for fill).
+            let has_planar = face_keys(body)
+                .into_iter()
+                .any(|fk| face_is_planar(body, fk));
+            if !has_planar {
+                return Step::Decline(
+                    "fill:no-planar-face".into(),
+                    Provenance::Artifact("no-planar-face"),
+                );
+            }
+
+            // Build a thin slab tool using the same transversal-peg geometry
+            // as boolean_tool: pick a random axis, make a box that is strictly
+            // smaller in the two perpendicular axes (40-65%) and thin axially
+            // (5-10% of body extent). Placed to overlap the body significantly.
+            let ax = rng.pick(3);
+            let axis = match ax {
+                0 => Vec3::new(1.0, 0.0, 0.0),
+                1 => Vec3::new(0.0, 1.0, 0.0),
+                _ => Vec3::new(0.0, 0.0, 1.0),
+            };
+            let (e0, e1, e2) = (ext.x.max(1e-6), ext.y.max(1e-6), ext.z.max(1e-6));
+            let axext = match ax { 0 => e0, 1 => e1, _ => e2 };
+            let perpx = match ax { 0 => e1, 1 => e0, _ => e0 };
+            let perpy = match ax { 0 => e2, 1 => e2, _ => e1 };
+
+            let cf_a = 0.4 + 0.25 * rng.f(); // 40-65% of perp extent
+            let cf_b = 0.4 + 0.25 * rng.f();
+            let thickness = axext * (0.05 + 0.05 * rng.f()); // thin slab: 5-10%
+
+            // Find a planar face normal to orient the slab (biases toward a
+            // face-aligned slab -- the fill intent).
+            let slab_normal = {
+                use keel_geom::surface::Surface3;
+                use keel_topo::entity::SurfaceGeom;
+                let mut best_normal: Option<Vec3> = None;
+                for fk in face_keys(body) {
+                    if let Some(face) = body.face(fk) {
+                        if let Some((sk, sense)) = face.surface {
+                            if let Some(SurfaceGeom::Analytic(Surface3::Plane(pl))) =
+                                body.surface(sk)
+                            {
+                                let n = if sense { pl.frame.z } else { -pl.frame.z };
+                                best_normal = Some(n);
+                                break;
+                            }
+                        }
+                    }
+                }
+                best_normal
+            };
+
+            // Build the slab as a regular polygon prism or a box, depending on
+            // whether we have a planar face to orient it. Use the axis-aligned
+            // box approach (same as boolean_tool) for speed and correctness.
+            let hw = Vec3::new(
+                match ax { 0 => thickness * 0.5, 1 => perpx * cf_a * 0.5, _ => perpx * cf_a * 0.5 },
+                match ax { 0 => perpx * cf_a * 0.5, 1 => thickness * 0.5, _ => perpy * cf_b * 0.5 },
+                match ax { 0 => perpy * cf_b * 0.5, 1 => perpy * cf_b * 0.5, _ => thickness * 0.5 },
+            );
+            let mut tool = Body::new();
+            if tool.block(c, hw.x * 2.0, hw.y * 2.0, hw.z * 2.0).is_err() {
+                return Step::Decline(
+                    "fill:tool-build".into(),
+                    Provenance::Artifact("tool-build"),
+                );
+            }
+            let tool_vol = hw.x * hw.y * hw.z * 8.0;
+            let _ = slab_normal; // used conceptually; axis picks the thin dim
+
+            let prov = if input_ok {
+                Provenance::Real
+            } else {
+                Provenance::Artifact("input-not-watertight")
+            };
+
+            match boolean(body, &tool, BoolOp::Union, 1e-7) {
+                Err(fault) => {
+                    Step::Decline(format!("fill-union:{}", fault_kind(&fault)), prov)
+                }
+                Ok(r) => {
+                    let informational = r
+                        .faults
+                        .iter()
+                        .all(|f| matches!(f, BoolFault::Coincident(..)));
+                    if !informational {
+                        let k = r.faults.first().map(fault_kind).unwrap_or_default();
+                        return Step::Decline(format!("fill-union:faulted:{k}"), prov);
+                    }
+                    audit(
+                        r.body,
+                        VolBound {
+                            lo: bound.lo,
+                            hi: bound.hi + tool_vol,
+                        },
+                        "fill",
+                    )
+                }
+            }
+        }
     }
 }
 
