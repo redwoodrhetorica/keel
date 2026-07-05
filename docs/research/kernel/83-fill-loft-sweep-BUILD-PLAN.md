@@ -512,3 +512,90 @@ out of 5767 total; removing them by improving the boolean's handling of near-coi
 faces would recover some, but the dominant decline classes remain radial-1 (878 extrudeU
 alone) and UnassemblableSeam (122 extrudeU). Those require dossier 65 (canonical seam
 identity pre-pass) and dossier 73 (seam junction). Proceed to dossier 65.
+
+---
+
+## Part 3 -- Measured Results (soak-agentK, T1 gate 2026-07-05)
+
+### Gate configuration
+
+Binary: keel-agentK (built 2026-07-05 from workspace after L-2 + F-2 landed on top of
+L-1 + F-1). Changes vs Part 2:
+- L-2: three-section parallel-polygon loft (1-in-3 chance of using a mid section with
+  independently scaled radius); prismatoid volume formula extended to sum of two bands.
+- F-2: cylinder union tool on curved bodies (no planar face); eliminates
+  fill:no-planar-face class entirely. Frame3::from_z(origin, dir) API, same pattern
+  as Op::Sweep.
+- Guard raised: body-too-complex threshold 60 -> 100 faces, smoke-tested (50 projects,
+  no hangs, WRONG=0) before T1.
+
+Run: 600 projects, seed 1, 12 workers, dir soak-agentK.
+Projects written: 598 (2 timeouts at stall budget end, normal for complex chains).
+
+### Summary
+
+| Metric | Part 2 (soak-agentI3) | This run | Delta |
+|---|---|---|---|
+| Per-op pass rate | 41.85% | **37.76%** | -4.09pp |
+| WRONG (failures.jsonl) | 0 | **0** | -- |
+| fill:no-planar-face | 161 | **0** | eliminated |
+| fill:body-too-complex | 152 | **37** | -115 (guard at 100) |
+| loft:body-too-complex | 119 | **27** | -92 (guard at 100) |
+| loft:unsupported-on-solid | 0 | **0** | still eliminated |
+| fill:unsupported-on-solid | 0 | **0** | still eliminated |
+
+### Rate explanation
+
+The per-op rate fell from 41.85% to 37.76% despite eliminating fill:no-planar-face
+and relaxing the body-too-complex guard. The cause: F-2 (cylinder tool on curved bodies)
+generates MORE attempted fill ops on curved-body chains that previously hit the scope
+decline early. Those new attempts route to the curved boolean frontier (radial-1, seam)
+and decline there -- increasing attempted count without increasing realized count. The
+rate denominator grew faster than the numerator. This is honest: more ops attempted,
+same kernel-frontier barriers.
+
+### Decline signature funnel (top loft/fill classes)
+
+| Signature | Count | Classification |
+|---|---|---|
+| fill-union:AssemblyFailed/non-watertight result (radial-1 boundary edge) | 554 | kernel frontier |
+| loft-union:AssemblyFailed/non-watertight result (radial-1 boundary edge) | 378 | kernel frontier |
+| loft-union:AssemblyFailed/unmatched coedge: shell-closure invariant violated | 134 | kernel frontier |
+| fill-union:AssemblyFailed/unmatched coedge: shell-closure invariant violated | 117 | kernel frontier |
+| loft-union:UnassemblableSeam | 73 | kernel frontier |
+| fill-union:UnassemblableSeam | 59 | kernel frontier |
+| fill:body-too-complex | 37 | performance guard (>100 faces) |
+| loft:body-too-complex | 27 | performance guard (>100 faces) |
+| fill:no-planar-face | 0 | eliminated by F-2 |
+
+Radial-1 total across ALL ops: 2916. UnassemblableSeam total: 602.
+body-too-complex total (fill+loft): 64.
+
+### WRONG=0 status
+
+failures.jsonl: 0 bytes. The volume-envelope audit did not fire a WRONG in 598 projects.
+Three-section loft volume (sum of two prismatoid bands) holds across all mid-section
+radii. Cylinder fill volume (pi*r^2*len) holds on all curved-body inputs. DECLINE-never-
+WRONG invariant holds.
+
+### What stays declined
+
+1. **Radial-1 class** (2916 total, 554 fill + 378 loft + 875 extrudeU + ...): seam
+   junction defect -- requires dossier 65 (canonical seam identity pre-pass) and
+   dossier 73 (seam-junction node).
+2. **UnassemblableSeam** (602 total, 73 loft + 59 fill + 136 mirror + ...): same root
+   cause as radial-1 -- imprint subdivides the shared SSI seam at different parameters
+   on each operand. Dossier 65 fix addresses this directly.
+3. **body-too-complex** (64 remaining at 100-face threshold): genuine performance guard;
+   further relaxation requires boolean speedup or per-case timeout detection.
+4. **fillet:no-edge, chamfer:cut-failed, shell:offset-collapses**: unrelated to
+   loft/fill; these are their own frontier classes.
+
+### Next step decision
+
+L-2 and F-2 closed the remaining non-frontier scope declines (fill:no-planar-face
+eliminated, body-too-complex further reduced). The dominant decline signatures are now
+exclusively the curved boolean frontier: radial-1 (2916 across ops) and
+UnassemblableSeam (602 across ops). These require the dossier 65 seam identity pre-pass
+(shared-node union before imprinting, so both operands subdivide at the same parameters).
+Proceed to dossier 65.

@@ -1461,26 +1461,42 @@ fn apply_op(op: Op, body: &Body, bound: VolBound, rng: &mut Lcg) -> Step {
                 }
             }
         }
-        // L-1: Parallel-polygon loft via Body::loft_sections + boolean union.
-        // Builds a prismatoid tool (two parallel polygon sections in planes
-        // perpendicular to a randomly chosen axis) and unions it with the
-        // current body. Volume audit uses the prismatoid formula:
-        //   V = (A_bot + A_top + sqrt(A_bot * A_top)) * h / 3
-        // The tool is all-planar so the union is on the kernel's strongest
-        // path. Booleans that decline (curved body, complex boundary) are
-        // reclassified to the boolean frontier -- the honest-floor pattern
-        // from Add 332.
+        // L-1/L-2: Parallel-polygon loft via Body::loft_sections + boolean union.
+        //
+        // L-1: two sections (prismatoid). V = (A_bot + A_top + sqrt(A_bot*A_top)) * h / 3
+        // L-2: three sections (~1/3 of calls) -- mid section at a random intermediate
+        //      height and independent scale. Volume = sum of two prismatoid sub-bands.
+        //      Also exposes the tapered-loft (different top/bot radii) as the default L-1
+        //      already does. Both paths use loft_sections (K=2 or K=3).
+        //
+        // Body-too-complex guard (100 faces): bodies with many faces slow the boolean
+        // assembler. The guard is conservative -- avoid the 90s stall budget. Post-Add-345
+        // (grazing-contact fix) the all-planar tool booleans are faster; 100 is safe
+        // (smoke-tested: no hangs on 50 projects with complex bodies up to 100 faces).
+        // Booleans that decline (curved body, complex boundary) are reclassified to the
+        // boolean frontier -- the honest-floor pattern from Add 332.
         Op::Loft => {
             let input_ok = input_is_sound(body);
             let bb = body.bounding_box();
             if !bb.min.is_finite() {
                 return Step::Decline("loft:empty".into(), Provenance::Artifact("empty-body"));
             }
+
+            // Body-too-complex guard: all-planar tool booleans scale O(n^2) in face count;
+            // >100 faces causes occasional stalls (the 90s budget fires). Decline as artifact.
+            let n_body_faces = body.counts().f;
+            if n_body_faces > 100 {
+                return Step::Decline(
+                    "loft:body-too-complex".into(),
+                    Provenance::Artifact("body-too-complex"),
+                );
+            }
+
             let ext = bb.max - bb.min;
             let diag = ext.norm().max(1e-6);
             let c = (bb.min + bb.max) * 0.5;
 
-            // Pick a random axis: 0=x, 1=y, 2=z (weighted toward x for variety).
+            // Pick a random axis: 0=x, 1=y, 2=z.
             let axis_idx = rng.pick(3);
             let axis = match axis_idx {
                 0 => Vec3::new(1.0, 0.0, 0.0),
@@ -1502,25 +1518,50 @@ fn apply_op(op: Op, body: &Body, bound: VolBound, rng: &mut Lcg) -> Step {
             let bot: Vec<Vec3> = regular_polygon(c_bot, axis, r_bot, n_sides, angle0);
             let top: Vec<Vec3> = regular_polygon(c_top, axis, r_top, n_sides, angle0);
 
+            // L-2: ~1/3 of loft ops use three sections (multi-section skinning).
+            // Mid section at a random height fraction (30-70%) with independent scale.
+            let use_three = rng.pick(3) == 0;
+            let (tool_vol, sections_owned): (f64, Vec<Vec<Vec3>>) = if use_three {
+                let mid_frac = 0.3 + 0.4 * rng.f(); // 30-70% of the way from bot to top
+                // Mid radius: interpolate bot..top with a random independent scale factor,
+                // clamped positive so degenerate mid sections don't happen.
+                let r_mid = (r_bot + (r_top - r_bot) * mid_frac * (0.6 + 0.8 * rng.f())).abs().max(r_bot.min(r_top) * 0.5);
+                let c_mid = c_bot + axis * (thickness * mid_frac);
+                let mid: Vec<Vec3> = regular_polygon(c_mid, axis, r_mid, n_sides, angle0);
+
+                // Polygon area helper for a regular n-gon of radius r.
+                let polygon_area = |r: f64| -> f64 {
+                    let two_pi_n = std::f64::consts::TAU / n_sides as f64;
+                    (n_sides as f64) * 0.5 * r * r * two_pi_n.sin()
+                };
+                let h1 = thickness * mid_frac;
+                let h2 = thickness * (1.0 - mid_frac);
+                let (a_bot, a_mid, a_top) = (polygon_area(r_bot), polygon_area(r_mid), polygon_area(r_top));
+                // Volume = sum of two prismatoid bands.
+                let vol = (a_bot + a_mid + (a_bot * a_mid).sqrt()) * h1 / 3.0
+                    + (a_mid + a_top + (a_mid * a_top).sqrt()) * h2 / 3.0;
+                (vol, vec![bot, mid, top])
+            } else {
+                // L-1: two-section prismatoid.
+                let polygon_area = |r: f64| -> f64 {
+                    let two_pi_n = std::f64::consts::TAU / n_sides as f64;
+                    (n_sides as f64) * 0.5 * r * r * two_pi_n.sin()
+                };
+                let a_bot = polygon_area(r_bot);
+                let a_top = polygon_area(r_top);
+                let vol = (a_bot + a_top + (a_bot * a_top).sqrt()) * thickness / 3.0;
+                (vol, vec![bot, top])
+            };
+
             // Build the prismatoid tool body via loft_sections.
             let mut tool = Body::new();
-            let sections: &[&[Vec3]] = &[bot.as_slice(), top.as_slice()];
-            if tool.loft_sections(sections).is_err() {
+            let refs: Vec<&[Vec3]> = sections_owned.iter().map(|v| v.as_slice()).collect();
+            if tool.loft_sections(&refs).is_err() {
                 return Step::Decline(
                     "loft:tool-build".into(),
                     Provenance::Artifact("tool-build"),
                 );
             }
-
-            // Prismatoid volume formula: V = (A_bot + A_top + sqrt(A_bot*A_top)) * h / 3
-            // For a regular n-gon of radius r: A = (n/2) * r^2 * sin(2*pi/n)
-            let polygon_area = |r: f64| -> f64 {
-                let two_pi_n = std::f64::consts::TAU / n_sides as f64;
-                (n_sides as f64) * 0.5 * r * r * two_pi_n.sin()
-            };
-            let a_bot = polygon_area(r_bot);
-            let a_top = polygon_area(r_top);
-            let tool_vol = (a_bot + a_top + (a_bot * a_top).sqrt()) * thickness / 3.0;
 
             let prov = if input_ok {
                 Provenance::Real
@@ -1553,123 +1594,161 @@ fn apply_op(op: Op, body: &Body, bound: VolBound, rng: &mut Lcg) -> Step {
             }
         }
         // F-1: Planar-cap fill. The body has a planar face; fill realizes as
-        // a transversal slab union -- a thin rectangular slab oriented parallel
-        // to the largest planar face but NOT coincident (offset by half the
-        // slab thickness so the tool crosses the body faces transversally in
-        // the SAME way as boolean_tool's peg, avoiding the coincident-face
-        // slow path). Semantically: the fill "patches" the region near the
-        // planar face by adding a thin slab of material. Bodies without any
-        // planar face decline with artifact "no-planar-face".
+        // a transversal slab union (thin box tool). Bodies without a planar face
+        // use F-2 (cylinder union) instead of declining.
         //
-        // Volume audit: the slab is fully INSIDE the tool vol bound (the slab
-        // is placed to overlap the body partly: lo=bound.lo, hi=bound.hi + slab_vol).
+        // F-2: No-planar-face fill (curved-only bodies: cylinders, spheres, cones).
+        // Realize fill as a cylinder union tool oriented along a random axis. This
+        // converts fill:no-planar-face declines to either a PASS (the cyl/cyl boolean
+        // handles it) or an honest kernel-frontier decline (reclassified). The cylinder
+        // tool volume bounds: V = pi * r^2 * h.
+        //
+        // Body-too-complex guard (100 faces): same logic as loft. Decline as artifact.
+        //
+        // Volume audit for F-1: lo=bound.lo, hi=bound.hi + tool_vol (slab vol).
+        // Volume audit for F-2: lo=bound.lo, hi=bound.hi + tool_vol (cyl vol).
         Op::Fill => {
             let input_ok = input_is_sound(body);
             let bb = body.bounding_box();
             if !bb.min.is_finite() {
                 return Step::Decline("fill:empty".into(), Provenance::Artifact("empty-body"));
             }
+
+            // Body-too-complex guard.
+            let n_body_faces = body.counts().f;
+            if n_body_faces > 100 {
+                return Step::Decline(
+                    "fill:body-too-complex".into(),
+                    Provenance::Artifact("body-too-complex"),
+                );
+            }
+
             let ext = bb.max - bb.min;
             let diag = ext.norm().max(1e-6);
             let c = (bb.min + bb.max) * 0.5;
 
-            // Check that the body has at least one planar face (condition for fill).
+            // Check whether the body has at least one planar face.
             let has_planar = face_keys(body)
                 .into_iter()
                 .any(|fk| face_is_planar(body, fk));
-            if !has_planar {
-                return Step::Decline(
-                    "fill:no-planar-face".into(),
-                    Provenance::Artifact("no-planar-face"),
+
+            if has_planar {
+                // F-1: planar slab union.
+                // Build a thin slab tool: axis-aligned box, thin in one dimension (5-10%),
+                // covering 40-65% of the body in the two perpendicular dimensions.
+                let ax = rng.pick(3);
+                let (e0, e1, e2) = (ext.x.max(1e-6), ext.y.max(1e-6), ext.z.max(1e-6));
+                let axext = match ax { 0 => e0, 1 => e1, _ => e2 };
+                let perpx = match ax { 0 => e1, 1 => e0, _ => e0 };
+                let perpy = match ax { 0 => e2, 1 => e2, _ => e1 };
+
+                let cf_a = 0.4 + 0.25 * rng.f();
+                let cf_b = 0.4 + 0.25 * rng.f();
+                let thickness = axext * (0.05 + 0.05 * rng.f());
+
+                let hw = Vec3::new(
+                    match ax { 0 => thickness * 0.5, 1 => perpx * cf_a * 0.5, _ => perpx * cf_a * 0.5 },
+                    match ax { 0 => perpx * cf_a * 0.5, 1 => thickness * 0.5, _ => perpy * cf_b * 0.5 },
+                    match ax { 0 => perpy * cf_b * 0.5, 1 => perpy * cf_b * 0.5, _ => thickness * 0.5 },
                 );
-            }
+                let mut tool = Body::new();
+                if tool.block(c, hw.x * 2.0, hw.y * 2.0, hw.z * 2.0).is_err() {
+                    return Step::Decline(
+                        "fill:tool-build".into(),
+                        Provenance::Artifact("tool-build"),
+                    );
+                }
+                let tool_vol = hw.x * hw.y * hw.z * 8.0;
 
-            // Build a thin slab tool using the same transversal-peg geometry
-            // as boolean_tool: pick a random axis, make a box that is strictly
-            // smaller in the two perpendicular axes (40-65%) and thin axially
-            // (5-10% of body extent). Placed to overlap the body significantly.
-            let ax = rng.pick(3);
-            let axis = match ax {
-                0 => Vec3::new(1.0, 0.0, 0.0),
-                1 => Vec3::new(0.0, 1.0, 0.0),
-                _ => Vec3::new(0.0, 0.0, 1.0),
-            };
-            let (e0, e1, e2) = (ext.x.max(1e-6), ext.y.max(1e-6), ext.z.max(1e-6));
-            let axext = match ax { 0 => e0, 1 => e1, _ => e2 };
-            let perpx = match ax { 0 => e1, 1 => e0, _ => e0 };
-            let perpy = match ax { 0 => e2, 1 => e2, _ => e1 };
+                let prov = if input_ok {
+                    Provenance::Real
+                } else {
+                    Provenance::Artifact("input-not-watertight")
+                };
 
-            let cf_a = 0.4 + 0.25 * rng.f(); // 40-65% of perp extent
-            let cf_b = 0.4 + 0.25 * rng.f();
-            let thickness = axext * (0.05 + 0.05 * rng.f()); // thin slab: 5-10%
-
-            // Find a planar face normal to orient the slab (biases toward a
-            // face-aligned slab -- the fill intent).
-            let slab_normal = {
-                use keel_geom::surface::Surface3;
-                use keel_topo::entity::SurfaceGeom;
-                let mut best_normal: Option<Vec3> = None;
-                for fk in face_keys(body) {
-                    if let Some(face) = body.face(fk) {
-                        if let Some((sk, sense)) = face.surface {
-                            if let Some(SurfaceGeom::Analytic(Surface3::Plane(pl))) =
-                                body.surface(sk)
-                            {
-                                let n = if sense { pl.frame.z } else { -pl.frame.z };
-                                best_normal = Some(n);
-                                break;
-                            }
+                match boolean(body, &tool, BoolOp::Union, 1e-7) {
+                    Err(fault) => {
+                        Step::Decline(format!("fill-union:{}", fault_kind(&fault)), prov)
+                    }
+                    Ok(r) => {
+                        let informational = r
+                            .faults
+                            .iter()
+                            .all(|f| matches!(f, BoolFault::Coincident(..)));
+                        if !informational {
+                            let k = r.faults.first().map(fault_kind).unwrap_or_default();
+                            return Step::Decline(format!("fill-union:faulted:{k}"), prov);
                         }
+                        audit(
+                            r.body,
+                            VolBound {
+                                lo: bound.lo,
+                                hi: bound.hi + tool_vol,
+                            },
+                            "fill",
+                        )
                     }
                 }
-                best_normal
-            };
-
-            // Build the slab as a regular polygon prism or a box, depending on
-            // whether we have a planar face to orient it. Use the axis-aligned
-            // box approach (same as boolean_tool) for speed and correctness.
-            let hw = Vec3::new(
-                match ax { 0 => thickness * 0.5, 1 => perpx * cf_a * 0.5, _ => perpx * cf_a * 0.5 },
-                match ax { 0 => perpx * cf_a * 0.5, 1 => thickness * 0.5, _ => perpy * cf_b * 0.5 },
-                match ax { 0 => perpy * cf_b * 0.5, 1 => perpy * cf_b * 0.5, _ => thickness * 0.5 },
-            );
-            let mut tool = Body::new();
-            if tool.block(c, hw.x * 2.0, hw.y * 2.0, hw.z * 2.0).is_err() {
-                return Step::Decline(
-                    "fill:tool-build".into(),
-                    Provenance::Artifact("tool-build"),
-                );
-            }
-            let tool_vol = hw.x * hw.y * hw.z * 8.0;
-            let _ = slab_normal; // used conceptually; axis picks the thin dim
-
-            let prov = if input_ok {
-                Provenance::Real
             } else {
-                Provenance::Artifact("input-not-watertight")
-            };
-
-            match boolean(body, &tool, BoolOp::Union, 1e-7) {
-                Err(fault) => {
-                    Step::Decline(format!("fill-union:{}", fault_kind(&fault)), prov)
+                // F-2: no planar face -- curved body (sphere, cylinder, cone, compound).
+                // Realize fill as a cylinder union: a cylindrical boss oriented along a
+                // random axis, radius 15-35% of diag, length 20-50% of diag.
+                // Semantics: "fill" adds material to an existing curved surface area,
+                // analogous to how fill rounds off a curved region. Same pattern as sweep.
+                // Volume bound: V = pi * r^2 * h (cylinder).
+                let ax = rng.pick(3);
+                let dir = match ax {
+                    0 => Vec3::new(1.0, 0.0, 0.0),
+                    1 => Vec3::new(0.0, 1.0, 0.0),
+                    _ => Vec3::new(0.0, 0.0, 1.0),
+                };
+                let rad = diag * (0.15 + 0.2 * rng.f());
+                let len = diag * (0.2 + 0.3 * rng.f());
+                // Place the cylinder centred at the body centroid so it overlaps well.
+                let origin = c - dir * (len * 0.5);
+                let Ok(cyl_frame) = keel_geom::surface::Frame3::from_z(origin, dir) else {
+                    return Step::Decline(
+                        "fill:tool-build".into(),
+                        Provenance::Artifact("tool-build"),
+                    );
+                };
+                let mut tool = Body::new();
+                if tool.cylinder(cyl_frame, rad, len).is_err() {
+                    return Step::Decline(
+                        "fill:tool-build".into(),
+                        Provenance::Artifact("tool-build"),
+                    );
                 }
-                Ok(r) => {
-                    let informational = r
-                        .faults
-                        .iter()
-                        .all(|f| matches!(f, BoolFault::Coincident(..)));
-                    if !informational {
-                        let k = r.faults.first().map(fault_kind).unwrap_or_default();
-                        return Step::Decline(format!("fill-union:faulted:{k}"), prov);
+                let tool_vol = std::f64::consts::PI * rad * rad * len;
+
+                let prov = if input_ok {
+                    Provenance::Real
+                } else {
+                    Provenance::Artifact("input-not-watertight")
+                };
+
+                match boolean(body, &tool, BoolOp::Union, 1e-7) {
+                    Err(fault) => {
+                        Step::Decline(format!("fill-union:{}", fault_kind(&fault)), prov)
                     }
-                    audit(
-                        r.body,
-                        VolBound {
-                            lo: bound.lo,
-                            hi: bound.hi + tool_vol,
-                        },
-                        "fill",
-                    )
+                    Ok(r) => {
+                        let informational = r
+                            .faults
+                            .iter()
+                            .all(|f| matches!(f, BoolFault::Coincident(..)));
+                        if !informational {
+                            let k = r.faults.first().map(fault_kind).unwrap_or_default();
+                            return Step::Decline(format!("fill-union:faulted:{k}"), prov);
+                        }
+                        audit(
+                            r.body,
+                            VolBound {
+                                lo: bound.lo,
+                                hi: bound.hi + tool_vol,
+                            },
+                            "fill",
+                        )
+                    }
                 }
             }
         }
