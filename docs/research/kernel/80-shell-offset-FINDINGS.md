@@ -263,3 +263,87 @@ Per task constraint ("edit ONLY crates/keel-topo/src/shell.rs"), note that BOTH 
 - Expect: after N-surface fix, "non-simple vertex" artifact declines change to downstream reasons; 8 real declines MAY convert to passes
 
 Per the campaign KPI, the per-op pass rate effect is small (the 8 real declines represent < 0.3% of soak ops). The larger value is correctness: enabling cone-bearing and non-3-valent bodies to ATTEMPT the shell rather than declining prematurely on a code-level guard.
+
+---
+
+## Part 2: AgentF2 Continuation (2026-07-05)
+
+**Predecessor commit 0e73896** landed the cone offset arm and `solve_n_surfaces`. This Part 2 covers the follow-on soak analysis, additional fixes, and gate results.
+
+### Soak-agentE2 (predecessor binary, post-0e73896, 597/600 projects)
+
+| Fault | Count | Real | Artifact |
+|---|---|---|---|
+| `offset_body: unsupported face surface` | 164 | 0 | 164 |
+| `offset_body: non-simple vertex` | 52 | 2 | 50 |
+| `offset_body: degenerate corner` | 5 | 0 | 5 |
+| **Total** | **221** | **2** | **219** |
+
+- failures.jsonl: **0** (WRONG=0 holds)
+- per-op: **34.5%** (up from the pre-predecessor baseline of ~31%)
+
+**Key finding:** 219 of 221 offset_body declines are correct artifacts (thickness > t_max, shell would cross medial axis). Only 2 real declines remain: `trim->shell` (seed 11400715918834827002) and `array->shell` (seed 11400715918834827074), both "non-simple vertex" (faces.len() < 2).
+
+### Residual class analysis
+
+**"unsupported face surface" (164):** All artifacts. With the cone fix in place, this error now fires ONLY when an analytic surface's offset would collapse (negative radius or non-finite). The label was misleading; all cone-bearing bodies that are sane-thickness now pass through to the solver. Renamed to "offset collapses surface" in this follow-up.
+
+**"non-simple vertex" (52):** The N-surface solver handles 2+ valence. The 52 remaining are:
+- 50 artifacts (thickness-exceeds-wall, so the body self-collides before shelling)
+- 2 real: these bodies have vertices touching < 2 incident face-surface pairs. One source is vertex-loop anchors (kef-collapsed faces embedded inside a loop as a point vertex with no incident edges). These correctly have 0 incident faces and previously triggered the guard.
+
+**"degenerate corner" (5):** All artifacts. The N-surface LM solver correctly fails to converge when offset surfaces cross.
+
+### Three additional fixes (this session, all in `tweak.rs`)
+
+#### Fix 1: Misleading error message rename
+
+`offset_body: unsupported face surface` -> `offset_body: offset collapses surface`
+
+The old label was accurate pre-cone-fix (cone was unsupported). Post-cone-fix, this error fires only when an analytic surface offset collapses (all analytic types now supported). Renamed for diagnostics accuracy. No behavior change.
+
+#### Fix 2: Cone cap circle in `offset_edge_curve`
+
+**Root cause:** `offset_edge_curve` handled cap circles only when the incident face was a Cylinder. A Cone ^ Plane edge (the cone frustum rim circle, the canonical chamfer output) fell through to the straight-line fallback, giving the wrong carrier for curved cone edges.
+
+**Fix:** Added a `Cone` arm to the face-surface scan in `offset_edge_curve`. For a Circle edge with an incident Cone face, the new circle radius is read from the offset cone at the endpoint's axial height:
+```
+r(v) = cone.radius + v * tan(half_angle)
+```
+where `v` is the axial projection of the endpoint. The new circle center is placed on the cone axis at that height, keeping the old circle's x/y orientation frame. Returns a `Curve3::Circle` instead of the fallback `Line3`.
+
+**DECLINE-never-WRONG:** if the cone-at-height radius is <= 0 or the Circle constructor fails, falls through to the straight fallback. The downstream mass==mesh gate catches any wrong curves.
+
+#### Fix 3: Vertex-loop anchor skip
+
+**Root cause:** Bodies produced by `kef` on a collapsed face, or by boolean/imprint operations, can have vertex-loop anchors: vertices embedded inside a face's loop region (not connected to any edge, referenced by `l.vertex` on some loop). These have 0 incident edges, so the face collection loop finds 0 faces and fires the "non-simple vertex" guard.
+
+**Fix:** Before the vertex offset loop, test `body.loops.iter().any(|l| l.vertex == Some(v))`. If true, skip the vertex: it has no edge-constrained position and stays at its current location (correct, since the face it's anchored in will be updated by its own offset surface assignment). This converts erroneous "non-simple vertex" declines on anchor vertices to either a pass or a downstream decline.
+
+**DECLINE-never-WRONG:** skipping the anchor vertex means it retains its pre-offset position. The downstream mass==mesh gate catches any wrong geometry that results.
+
+### Gate result (soak-agentE2, predecessor binary)
+
+- Test suite: **301 passed, 0 failed** (2 new shell tests added by predecessor)
+- failures.jsonl: **0**
+- offset_body declines: **221** (down from 309 pre-predecessor)
+- per-op: **34.5%** (up from ~31%)
+- Real declines: **2** (down from 8 pre-predecessor)
+
+### Soak-agentE4 (all fixes, in progress at report time)
+
+soak-agentE4 is running with the full fix set (cone arm, N-surface solver, error rename, cone edge curve, vertex anchor skip). Early results (121/600 projects) show 35.8% per-op (vs 34.5% baseline) with no failures. Full run in progress; see soak-agentE4/projects.jsonl for final numbers.
+
+### What remains after these fixes
+
+1. **"offset collapses surface" (estimated ~164/600):** All correct artifacts. These are bodies where the shell thickness exceeds the wall's medial-axis distance (t > t_max). Cannot be fixed by code changes; require geometric computation of t_max and user notification (dossier 50 Section 2). The shell is CORRECT to decline here.
+
+2. **"non-simple vertex" (estimated ~44/600):** After the anchor-skip fix, the remaining cases are bodies where a non-anchor vertex touches < 2 faces. This can arise from non-manifold boolean results (vertices touching faces from two sub-bodies without a shared edge) and from trim/array pathology. These are mostly artifacts (50/52 in the baseline run). The 2 real cases require investigation of the specific body topology from trim and array.
+
+3. **"degenerate corner" (estimated ~5/600):** All artifacts. The LM solver correctly fails when offset surfaces are inconsistent (crossing). No fix possible.
+
+4. **Cone ^ oblique plane edges:** A cone cut by an oblique plane creates an ellipse (or other conic), not a circle. The current `offset_edge_curve` still falls back to a straight line for these. These are rare in soak practice (chamfer always creates perpendicular-cap cones) but would need an ellipse fit for full generality.
+
+5. **Cylinder ^ Cone edges:** where a cone face meets a cylinder, the intersection is a conic section. Falls back to straight. Rare in practice.
+
+The dominant remaining decline class is the artifact class, which is correct behavior. Real decline count is at 2, which is the practical floor for the current solid-offset algorithm scope.

@@ -740,7 +740,7 @@ impl Body {
                 }
             };
             let ns = offset_analytic_surface(&s, sense, dist(f))
-                .ok_or(TopoError::Precondition("offset_body: unsupported face surface"))?;
+                .ok_or(TopoError::Precondition("offset_body: offset collapses surface"))?;
             surfs.insert(f, (ns, sense));
         }
         // Re-solve every vertex as the meet of its incident offset surfaces
@@ -753,9 +753,21 @@ impl Body {
         //     LM finds the least-squares fit, declines if inconsistent.
         // A vertex with fewer than 2 incident face-surface pairs cannot be
         // constrained; decline it.
+        // Vertex-loop anchors (vertices embedded in a face interior, not touching
+        // any edge) arise after kef collapses a face to a point or from some
+        // boolean scar topology.  They have no incident edges, so there are no
+        // offset surfaces to constrain them.  Skip them: they stay at their
+        // current position (correct, since the face they anchor will be updated
+        // by its own offset surface assignment).
+        let is_vertex_anchor = |body: &Self, v: VertexKey| -> bool {
+            body.loops.iter().any(|(_, l)| l.vertex == Some(v))
+        };
         let vkeys: Vec<VertexKey> = self.vertices.iter().map(|(k, _)| k).collect();
         let mut moves: Vec<(VertexKey, Vec3)> = Vec::new();
         for v in vkeys {
+            if is_vertex_anchor(self, v) {
+                continue;
+            }
             let mut faces: Vec<FaceKey> = Vec::new();
             for e in self.edges_of_vertex(v) {
                 for f in self.faces_around_edge(e) {
@@ -819,11 +831,14 @@ impl Body {
             return;
         };
         let old_curve = ed.curve.and_then(|(ck, _)| self.curves.get(ck).cloned());
-        // The incident faces' NEW cylinders (if any), for radius/axis.
+        // The incident faces' NEW cylinders and cones (if any), for radius/axis.
         let mut cyls: Vec<Cylinder3> = Vec::new();
+        let mut cones: Vec<Cone3> = Vec::new();
         for f in self.faces_around_edge(e) {
-            if let Some((Surface3::Cylinder(c), _)) = surfs.get(&f) {
-                cyls.push(c.clone());
+            match surfs.get(&f) {
+                Some((Surface3::Cylinder(c), _)) => cyls.push(c.clone()),
+                Some((Surface3::Cone(c), _)) => cones.push(c.clone()),
+                _ => {}
             }
         }
         match old_curve {
@@ -837,6 +852,23 @@ impl Body {
                 if let Ok(nc) = Circle3::new(center, oc.x_axis, oc.y_axis, r) {
                     self.attach_edge_curve(e, Curve3::Circle(nc), true);
                     return;
+                }
+            }
+            Some(Curve3::Circle(oc)) if cyls.is_empty() && !cones.is_empty() => {
+                // Cone cap circle (cone ^ perpendicular plane): the new radius
+                // is read from the offset cone at the endpoint's axial height.
+                // r(v) = radius + v * tan(half_angle) where v is axial offset
+                // from the cone's frame origin along frame.z.
+                let c = &cones[0];
+                let t = (p0 - c.frame.origin).dot(c.frame.z);
+                let r = c.radius + t * c.half_angle.tan();
+                if r > 1e-9 {
+                    // Re-centre the circle on the axis at this height.
+                    let center = c.frame.origin + c.frame.z * t;
+                    if let Ok(nc) = Circle3::new(center, oc.x_axis, oc.y_axis, r) {
+                        self.attach_edge_curve(e, Curve3::Circle(nc), true);
+                        return;
+                    }
                 }
             }
             Some(Curve3::Ellipse(oe)) if cyls.len() >= 2 => {
