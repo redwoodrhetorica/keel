@@ -9182,7 +9182,7 @@ fn imprint_operand(
                 let tgt = planar_face_containing(&working, probe, etol)
                     .or_else(|| curved_face_containing(&working, probe, etol))
                     .or_else(|| sphere_face_containing_3d(&working, probe, etol));
-                match tgt {
+                let tgt = match tgt {
                     Some(fk) => fk,
                     None => {
                         faults.push(BoolFault::AssemblyFailed(
@@ -9190,6 +9190,55 @@ fn imprint_operand(
                         ));
                         continue;
                     }
+                };
+                // Dossier 78: the midpoint probe locates a fragment by 3D
+                // on-surface membership only; for a cylinder/cone lateral it
+                // accepts ANY sibling fragment sharing the axial height band,
+                // ignoring angular position. An arrangement of parallel rulings
+                // (each its own component, joined only at distinct rim points)
+                // is imprinted one at a time, and after an earlier ruling's
+                // split_face the next ruling's midpoint can land on a fragment
+                // that owns only ONE of its two rim endpoints -- the other now
+                // lives on the sibling fragment. imprint_open_chain then faults
+                // "open chain end not on boundary", the face never splits, and
+                // the body carries an open boundary (the radial-1 decline).
+                // PREFER a fragment whose boundary actually contains BOTH chain
+                // endpoints. This is a preference layered over the midpoint
+                // target: if no fragment owns both ends, keep the midpoint
+                // target unchanged (behavior-neutral for cases that worked;
+                // genuinely-spanning seams stay declined). DECLINE-never-WRONG
+                // is preserved -- a mis-targeted split still fails the
+                // downstream watertightness gate.
+                let cends: Vec<Vec3> = comp
+                    .iter()
+                    .flat_map(|&i| {
+                        let (a, b) = curve_endpoints(&seams[i].curve);
+                        [a, b]
+                    })
+                    .collect();
+                // Chain extremes = endpoints that appear exactly once among the
+                // component's seam endpoints (interior chain nodes appear twice).
+                let extremes: Vec<Vec3> = cends
+                    .iter()
+                    .copied()
+                    .filter(|&p| {
+                        cends.iter().filter(|&&q| (q - p).norm() <= etol).count() == 1
+                    })
+                    .collect();
+                let owns_both = |fk: FaceKey| -> bool {
+                    extremes.iter().all(|&p| {
+                        working.loop_fin_ending_at_point(fk, p, etol).is_some()
+                            || working.edge_on_face_containing(fk, p, etol).is_some()
+                    })
+                };
+                if extremes.len() == 2 && !owns_both(tgt) {
+                    working
+                        .face_keys()
+                        .into_iter()
+                        .find(|&fk| owns_both(fk))
+                        .unwrap_or(tgt)
+                } else {
+                    tgt
                 }
             } else {
                 face
