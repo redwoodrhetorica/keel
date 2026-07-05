@@ -736,6 +736,14 @@ impl Body {
     /// general-position fillet succeeds at one such corner but DECLINES at its
     /// mirror twin (bottom vs top of a box), purely on a sign accident.
     ///
+    /// For a CIRCLE-ARC cap edge (e.g. the end arc of a prior fillet that has
+    /// become a model edge), the chord-based straddle test is geometrically
+    /// wrong: the chord from u0 to u1 approximates the arc and may have the
+    /// wrong sign relative to the spring plane even when the arc properly
+    /// crosses it. The arc case uses the exact analytic spring-plane / circle
+    /// intersection: solve A*cos(th) + B*sin(th) + D = 0 for the arc's
+    /// angular range, returning the crossing point on the actual circle.
+    ///
     /// Returns the crossing POINT (the endpoint's own coordinates in the
     /// endpoint case). The caller `split_edge`s there, which creates a fresh
     /// vertex coincident with the existing endpoint plus a zero-length stub;
@@ -751,6 +759,80 @@ impl Body {
         let (u0k, u1k) = edge.bounds;
         let u0 = self.vertices.get(u0k)?.point;
         let u1 = self.vertices.get(u1k)?.point;
+
+        // --- CIRCLE-ARC cap edge: prior fillet end-arc promoted to model edge. ---
+        // A blend end arc is a quarter-circle (or slightly less after ridge
+        // splits); the chord from u0 to u1 is a poor approximation and the
+        // linear straddle test can return the wrong sign on both endpoints
+        // even though the arc genuinely crosses the spring plane. Use the
+        // exact arc-plane intersection instead.
+        if let Some(Curve3::Circle(ci)) =
+            edge.curve.and_then(|(ck, _)| self.curves.get(ck))
+        {
+            let ci = *ci;
+            let tau = core::f64::consts::TAU;
+            // Endpoint coincidence test (same logic as the straight case but
+            // using the actual 3D distance from the spring plane, not a chord
+            // approximation).
+            let s0_dot = (u0 - o).dot(m);
+            let s1_dot = (u1 - o).dot(m);
+            let tol_arc = 1e-7 * (ci.radius + 1.0);
+            if s0_dot.abs() <= tol_arc {
+                return Some(u0);
+            }
+            if s1_dot.abs() <= tol_arc {
+                return Some(u1);
+            }
+            // Spring plane: (p - o).m = 0, p on the circle =>
+            //   A*cos(th) + B*sin(th) + D = 0
+            // where A = r * x.m, B = r * y.m, D = (center-o).m.
+            let a_c = ci.radius * ci.x_axis.dot(m);
+            let b_c = ci.radius * ci.y_axis.dot(m);
+            let d_c = (ci.center - o).dot(m);
+            let r2 = a_c * a_c + b_c * b_c;
+            if r2 < 1e-24 {
+                // Spring direction is along the circle axis -- no crossing.
+                return None;
+            }
+            let ratio = -d_c / r2.sqrt();
+            if ratio.abs() > 1.0 + 1e-9 {
+                // Spring plane misses the full circle.
+                return None;
+            }
+            let ratio_clamped = ratio.clamp(-1.0, 1.0);
+            // A*cos(th) + B*sin(th) = R*cos(th - phi) where phi = atan2(B, A):
+            //   R*cos(th - phi) = -D => th = phi +/- acos(-D/R).
+            // atan2(B, A) in Rust = b_c.atan2(a_c): cos(phi)=A/R, sin(phi)=B/R.
+            let phi = b_c.atan2(a_c);
+            let delta = ratio_clamped.acos();
+            // Two candidates: th = phi +/- delta.
+            // Signed arc span from u0 to u1 (|sweep| <= pi for blend arcs).
+            let sweep = edge.arc_sweep.unwrap_or_else(|| {
+                let s = (ci.project(u1) - ci.project(u0)).rem_euclid(tau);
+                if s > core::f64::consts::PI { s - tau } else { s }
+            });
+            let th0 = ci.project(u0);
+            for sign in [1.0_f64, -1.0_f64] {
+                let th = phi + sign * delta;
+                // Is th in the arc [th0, th0+sweep]?
+                // Normalise (th - th0) into [0, tau) then check against |sweep|.
+                let dth = (th - th0).rem_euclid(tau);
+                let in_arc = if sweep >= 0.0 {
+                    dth <= sweep + 1e-9
+                } else {
+                    // Negative sweep: arc goes CW, normalise against -sweep.
+                    let dth_cw = (th0 - th).rem_euclid(tau);
+                    dth_cw <= -sweep + 1e-9
+                };
+                if in_arc {
+                    let pt = ci.point(th);
+                    return Some(pt);
+                }
+            }
+            return None;
+        }
+
+        // --- STRAIGHT cap edge: original linear straddle test. ---
         let s0 = (u0 - o).dot(m);
         let s1 = (u1 - o).dot(m);
         let len = (u1 - u0).norm().max(1e-12);
@@ -7882,5 +7964,61 @@ mod tests {
         let e = top_right_edge(&b);
         assert!(b.blend_cylinder_for_edge(e, 0.0).is_err());
         assert!(b.blend_cylinder_for_edge(e, -1.0).is_err());
+    }
+
+    #[test]
+    fn fillet_on_arc_cap_edge_after_prior_fillet() {
+        // Regression for the "spring misses cap edge (overflow?)" decline
+        // on circle-arc cap edges (dossier 56 / Add-82 finding): a second
+        // fillet on an edge ADJACENT to a first fillet hits the first
+        // fillet's circular end arc as its cap edge. The old linear straddle
+        // test treated the arc as its chord and returned None even though
+        // the spring plane genuinely intersects the arc. The fix in
+        // `spring_crosses_cap_edge` solves A*cos+B*sin+D=0 within the arc
+        // angular span.
+        //
+        // Setup: a 2x2x2 box. Fillet the top-right edge (y=2, z=2, x in
+        // [0,2]) with r=0.3. Then fillet the top-front edge (y=2, z=2 after
+        // the first fillet -- actually the new top face's front edge) but
+        // specifically the top-LEFT edge (y=2, z=2, complementary face normals)
+        // which shares a vertex with the first fillet and whose cap edge at
+        // that vertex is the first fillet's circular end arc.
+        //
+        // Exact oracle: the second fillet removes an additional quarter-disc
+        // prism of cross-section (r^2 - pi*r^2/4) from the already-filleted
+        // body. We use mass==mesh agreement and validate() as the oracle since
+        // the two-fillet closed form is more complex; the main check is that
+        // fillet_edge does NOT return Err (i.e. the arc-cap fix enables it).
+        let r = 0.3f64;
+        let mut base = Body::new();
+        base.block(Vec3::ZERO, 2.0, 2.0, 2.0).unwrap();
+
+        // First fillet: top-right edge (normals +z and +x).
+        let e1 = edge_between_faces(&base, Vec3::new(0., 0., 1.), Vec3::new(1., 0., 0.));
+        let f1 = base.fillet_edge(e1, r).expect("first fillet must pass");
+        assert!(f1.validate().is_ok(), "first fillet invalid");
+
+        // Second fillet: top-front edge (normals +z and +y), adjacent to e1.
+        // After the first fillet the sharp top-front edge still exists (normals
+        // +z and +y); at the shared corner vertex x=2, the cap edge is the
+        // circular end arc of the first fillet.
+        let e2 = edge_between_faces(&f1, Vec3::new(0., 0., 1.), Vec3::new(0., 1., 0.));
+        let f2 = f1
+            .fillet_edge(e2, r)
+            .expect("second fillet on arc-cap edge must pass (arc-cap fix)");
+        assert!(f2.validate().is_ok(), "second fillet invalid");
+        // Mass-mesh agreement (gate_blend_result already checked this via
+        // the internal gate, but assert explicitly for test clarity).
+        let mass = f2.mass_properties().unwrap().volume;
+        let mesh = f2.mesh_volume();
+        let rel = (mass - mesh).abs() / (1.0 + mass.abs());
+        assert!(
+            rel < 0.03,
+            "second fillet mass {mass} != mesh {mesh} (rel {rel})"
+        );
+        assert!(
+            mass < 8.0 && mass > 7.0,
+            "second fillet mass {mass} out of range"
+        );
     }
 }
