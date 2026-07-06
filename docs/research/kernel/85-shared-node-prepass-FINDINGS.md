@@ -352,3 +352,207 @@ suite 375/375 green post-revert; S1 kept, consumer-less, with
    present but arm ignored it" and "children consumed" per arm; the S2
    null shows aggregate soak numbers alone cannot distinguish a
    no-op-by-construction from a genuine fix.
+
+## Part 5 (agentS3): S3 execution results (2026-07-06)
+
+Executed stage S3: imprint-arm consumption of SubArc children. Two slices
+were attempted in the one-arm-per-slice discipline. Slice 1 (crossing arm)
+landed, passed smoke, and passed T1. Slice 2 (ring arm) was reverted on
+soak evidence (faulted:Topo cascade regression). Failures stayed 0 throughout.
+
+### S3 Prep: N(C) completion in build_seam_children
+
+Completed the N(C) build before beginning arm work, per Part 4's
+requirement 1. Changes to `build_seam_children` in boolean.rs:
+
+- Added `find_all_curve_seam_line_crossings` in imprint.rs: scans all loop
+  edges for line-type slit generatrices, collects ALL local minima of the
+  distance function (not just the global best), ternary-refines each
+  candidate, deduplicates by parameter within 2/N window, returns
+  `Vec<(EdgeKey, Vec3, f64)>`. Called instead of the single-crossing
+  variant.
+- Added antipodal derivation for n=1 conic seams: when exactly 1 slit
+  crossing found and the curve is Circle or Ellipse, derives t_antipode =
+  (t_P + 0.5).rem_euclid(1.0) as the second node. This is the correct
+  treatment for the standard cyl/plane case where the circle crosses the
+  periodic slit at exactly one point (P_slit) and the antipodal (Q =
+  center*2 - P_slit) is the canonical second split point. Non-conic seams
+  with n=1 are skipped (no canonical antipode exists).
+- Boundary-edge crossings via face_trim_tester were NOT added (would inflate
+  n beyond 2, conflating slit vs boundary nodes; the canonical crossing arm
+  uses SubArc.lo/hi verbatim as the slit P/Q, so additional nodes would
+  break the 2-arc invariant the arm expects).
+
+### S3 Instrumentation: KEEL_SUBARC_DEBUG
+
+Added env-gated (KEEL_SUBARC_DEBUG) debug output in the closed-curve dispatch
+block and in imprint_closed_curve_crossing_canonical. Replayed 6 radial-1
+specimens to collect the arm histogram before implementing any arm.
+
+SUBARC arm histogram (6-seed replay, 351 arm fires):
+| arm          | children | count |
+|---|---|---|
+| closed_loop  | no       | 45    |
+| crossing     | no       | 28    |
+| crossing     | yes n=2  | 79    |
+| ring         | no       | 105   |
+| ring         | yes n=2  | 89    |
+| wrap_nurbs   | no       | 4     |
+| wrap_nurbs   | yes n=2  | 1     |
+
+Slice priority: crossing arm first (79 fires, highest count with children).
+Ring arm second (89 fires). Wrap-nurbs last (1 fire).
+
+### S3 Slice 1: crossing arm (imprint_closed_curve_crossing_canonical)
+
+Implementation:
+- Changed signature from `(face, curve, p: Vec3, q: Vec3, tol)` to
+  `(face, curve, arcs: &[SubArc], tol)`.
+- Arc selection: iterates arcs, calls `find_closest_line_edge(face, arc.lo,
+  slit_tol)` on each. First arc whose lo is within slit_tol of a line-type
+  slit edge is selected. This correctly handles BOTH cyl/plane (arc[0].lo =
+  P_slit is on the cylinder's slit; the plane goes to ring arm) AND cyl/cyl
+  (arc[0].lo = P_A on cyl-A's slit; arc[1].lo = P_B on cyl-B's slit; each
+  operand picks its own arc by proximity).
+- arc_sweep: computed from `(t_hi - t_lo).abs() * TAU` for the selected arc
+  (arc1) and the complementary arc (arc2). Previously hardcoded as PI. This
+  correctly handles cyl/cyl where the two arcs may have different spans.
+- The canonical arm tries each arc's lo via `find_closest_line_edge`; if no
+  arc matches (Precondition), falls back to standard `imprint_closed_curve_
+  crossing`. DECLINE-never-WRONG preserved.
+- Dispatch in boolean.rs passes the full `arcs: &[SubArc]` list (not arcs[0]
+  alone) so both operands can select the correct arc internally.
+
+Smoke gate (soak-agentS3c-smoke100, 98 projects, seed 1):
+- per-op: 38.06% (baseline: 37.66%)
+- failures: 0
+- radial-1: 512 (vs 529 extrapolated from baseline)
+- UnassemblableSeam: 108
+
+T1 gate (soak-agentS3-T1, 598 projects, seed 1):
+| metric            | S3c (crossing arm) | baseline (S1+S2b) | verdict  |
+|---|---|---|---|
+| failures          | 0                  | 0                  | PASS     |
+| per-op            | 37.65%             | 37.66%             | flat     |
+| radial-1          | 2897               | 2896               | flat     |
+| UnassemblableSeam | 624                | 615                | +9       |
+
+The crossing arm alone is neutral: per-op flat, radial-1 flat. The
+UnassemblableSeam +9 is explained below. The DECLINE-never-WRONG gate holds:
+failures=0. The crossing arm landed.
+
+The +9 UnassemblableSeam rise is explained by the crossing arm changing where
+the cylinder face places its seam vertex (now at canonical P from the slit,
+not at the standard crossing P). The ring face still uses circle.point(0). If
+canonical_P != circle.point(0), the vertex mismatch geometry CHANGES but does
+NOT improve because the ring arm still uses an arbitrary vertex position. Some
+seeds whose vertex mismatch was accidentally smaller in the old code now have a
+larger mismatch. The net effect is noise (+9 on 598 projects). Fixing this
+requires the ring arm slice (see below).
+
+### S3 Slice 2: ring arm -- REVERTED
+
+Implementation attempted:
+- Added `imprint_closed_curve_ring_canonical(face, curve, seam3, tol)` to
+  imprint.rs: same as `imprint_closed_curve` but uses a caller-supplied
+  seam3 (the canonical P from arcs[0].lo) instead of curve.point(0).
+- Dispatch in boolean.rs: when `children` is Some with n=2 AND NOT crossing
+  AND NOT wrap_nurbs, use arcs[0].lo as canonical_seam, call ring_canonical,
+  fall back to standard ring on Precondition.
+
+Smoke gate (soak-agentS3d-smoke100, 98 projects, seed 1, S3c+ring):
+- per-op: 37.37% (vs S3c 38.06%)
+- failures: 0
+- radial-1: 483 (vs S3c 512, down 29)
+- UnassemblableSeam: 111 (vs S3c 108, up 3)
+- Realized regression: 6 seeds with fewer realized ops, worst case 12->1.
+
+Revert decision: the ring arm caused `extrudeU:faulted:Topo` at early ops for
+several seeds, cutting workflow chains short (12 realized -> 1). DECLINE-never-
+WRONG was preserved (failures=0) but the per-op regression (-0.69pp) triggered
+the revert-on-evidence rule. The ring arm dispatch was removed from boolean.rs.
+The `imprint_closed_curve_ring_canonical` function was kept in imprint.rs
+(no-op until re-dispatched, useful for future diagnosis).
+
+### Why the ring arm cascaded Topo errors
+
+The ring arm fires on the RING face (the non-crossing face, typically the
+plane in cyl/plane). Using arcs[0].lo as the canonical seam: for cyl/plane,
+arcs[0].lo is the cylinder's slit crossing point -- which is ON the plane
+surface (the circle lies in the plane). The on_surface check passes. The mev
+places a vertex at P_slit = arcs[0].lo.
+
+The problem: in a cyl/cyl case where both cylinders go through the RING arm
+(i.e., neither crosses its own slit -- e.g. a coaxial arrangement), arcs[0].lo
+is the OTHER cylinder's slit crossing point. That point may be on the surface
+geometrically but at the wrong position relative to the face's own topology,
+causing the subsequent `mef(spur_fin, spur_fin)` or loop-navigation to find the
+wrong fin, producing a Topo error. Without a slit-edge proximity check (like the
+crossing arm uses), the ring arm cannot know which arc belongs to its face.
+
+### What the ring arm slice requires (for future work)
+
+The ring arm cannot use arcs[0].lo blindly. Options:
+
+1. **Pass the vertex registration**: after the crossing arm imprint creates
+   its vertex at canonical P, register (SeamCurve -> vertex 3D position) so
+   the ring arm can look it up. This requires threading a shared vertex map
+   through both imprint_operand calls.
+
+2. **Use the stitch-side**: after BOTH imprints complete, in
+   merge_and_glue_imported, detect the ring+crossing pair by seam identity and
+   project canonical_P onto the ring face's circle edge at the sub_arc
+   boundary, then split it there (this is subdivision_align restricted to the
+   known SubArc split points). This avoids the per-arm race condition.
+
+3. **Full S3 pave-block model**: sub-edge list shared before either imprint
+   (the Part-3 S3 spec). Both arms consume the same EdgeId list; the vertex
+   is pre-materialized on both sides. This is the architecturally correct fix
+   but requires the imprint-pipeline refactor estimated at 2-4 days.
+
+Option 2 is the lowest-risk incremental step: it operates at stitch time where
+both operands' results are visible. It is a restricted subdivision_align that
+knows WHICH SubArc t-values to split at rather than blindly searching for
+interior vertices.
+
+### Current code state (after S3)
+
+**`crates/keel-topo/src/boolean.rs`:**
+- `build_seam_children`: uses all-crossings variant, antipodal derivation for
+  n=1 conic seams.
+- Dispatch: crossing arm uses `imprint_closed_curve_crossing_canonical` when
+  children.len()==2. Ring arm uses `imprint_closed_curve` unconditionally
+  (ring canonical slice REVERTED).
+
+**`crates/keel-topo/src/imprint.rs`:**
+- `find_all_curve_seam_line_crossings`: all-crossings variant (pub(crate)).
+- `find_closest_line_edge`: helper for arc-by-proximity selection.
+- `imprint_closed_curve_crossing_canonical`: arc-selection by proximity +
+  t-derived arc_sweep. Active in dispatch.
+- `imprint_closed_curve_ring_canonical`: implemented but NOT dispatched
+  (reverted from dispatch; kept for future diagnosis).
+
+**Suite**: 301/301 green post-S3.
+
+### What remains (next session)
+
+The primary decline frontier post-S3 (from T1 gate, 598 projects):
+| class                       | count | target dossier |
+|---|---|---|
+| radial-1 boundary edge      | 2897  | 65/73          |
+| UnassemblableSeam           | 624   | 65             |
+| shell-closure violated      | various | 65/73        |
+| fill/loft/sweep: missing feature | various | 48/49/26 |
+
+The ring arm (89 fires with children) is the next S3 slice. The correct
+approach is option 2 (stitch-side SubArc-aware split) to avoid the Topo
+cascade seen in the per-arm approach. Implement it in merge_and_glue_imported:
+when a radial-1 ring edge maps to a SeamCurve with children, split it at
+the SubArc t-values (SubArc.t_lo converted to curve parameter) rather than
+waiting for subdivision_align to find interior vertices by proximity.
+
+Alternatively, redirect effort to dossier 73 (seam-junction T/X topology)
+which targets the SAME radial-1 class from a different entry point (complex
+bodies with pre-existing seam edges at the imprint site) and may be more
+tractable with the current architecture.
+

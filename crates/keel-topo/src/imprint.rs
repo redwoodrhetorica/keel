@@ -100,6 +100,99 @@ impl Body {
         })
     }
 
+    /// Canonical ring imprint (dossier 65 S3 ring-arm slice): like
+    /// `imprint_closed_curve` but uses a caller-supplied canonical seam
+    /// vertex `seam3` instead of `curve.point(0)`. This ensures the ring
+    /// vertex matches the canonical P from `SubArc` children so
+    /// cross-operand stitch can pair vertices by proximity.
+    ///
+    /// Falls back to `imprint_closed_curve` if `seam3` is not on the
+    /// face surface within tol (DECLINE-never-WRONG).
+    pub(crate) fn imprint_closed_curve_ring_canonical(
+        &mut self,
+        face: FaceKey,
+        curve: &Curve3,
+        seam3: Vec3,
+        tol: f64,
+    ) -> Result<ImprintReport, TopoError> {
+        let (pcurve, _seam3_default) = self.curve_pcurve_on_any(face, curve, tol)?;
+
+        // Verify the canonical seam point lies on the face surface.
+        let check_tol = tol.max(1e-5);
+        let on_surface = self
+            .faces
+            .get(face)
+            .and_then(|f| f.surface)
+            .and_then(|(sk, _)| self.surfaces.get(sk).cloned())
+            .map(|s| match s {
+                crate::entity::SurfaceGeom::Analytic(a) => {
+                    a.project(seam3).map(|r| r.distance <= check_tol).unwrap_or(false)
+                }
+                crate::entity::SurfaceGeom::Nurbs(n) => {
+                    keel_geom::project::project_point_surface(&n, seam3, check_tol)
+                        .map(|r| r.distance <= check_tol)
+                        .unwrap_or(false)
+                }
+            })
+            .unwrap_or(false);
+        if !on_surface {
+            return Err(TopoError::Precondition(
+                "ring_canonical: canonical seam point not on face surface",
+            ));
+        }
+
+        let lp = self
+            .faces
+            .get(face)
+            .and_then(|f| f.loops.first().copied())
+            .ok_or(TopoError::StaleKey)?;
+        let outer_fin = self
+            .loops
+            .get(lp)
+            .and_then(|l| l.fin)
+            .ok_or(TopoError::Precondition("ring_canonical: face has no outer fin"))?;
+
+        // MEV spur to the canonical seam point (not curve.point(0)).
+        let spur = self.mev(MevSite::AfterFin(outer_fin), seam3)?;
+        let spur_fin = self.fin_ending_at_vertex(lp, spur.vertex)?;
+
+        // Closed self-loop edge at the canonical seam vertex.
+        let mef = self.mef(spur_fin, spur_fin, None)?;
+        let circle_edge = mef.edge;
+        let disc_face = mef.face;
+
+        // Kill the spur bridge.
+        let spur_fin2 = self.fin_ending_at_vertex(lp, spur.vertex)?;
+        self.kemr(spur_fin2)?;
+
+        // Attach geometry: same as imprint_closed_curve.
+        let ckey = self.add_curve(curve.clone());
+        if let Some(e) = self.edges.get_mut(circle_edge) {
+            e.curve = Some((ckey, true));
+        }
+        let pkey = self.add_curve(Curve3::Nurbs(pcurve));
+        let radial = self
+            .edges
+            .get(circle_edge)
+            .map(|e| e.radial.clone())
+            .unwrap_or_default();
+        for fk in radial {
+            if let Some(f) = self.fins.get_mut(fk) {
+                f.pcurve = Some((pkey, true));
+            }
+        }
+        if let Some((sk, sense)) = self.faces.get(face).and_then(|f| f.surface)
+            && let Some(df) = self.faces.get_mut(disc_face)
+        {
+            df.surface = Some((sk, sense));
+        }
+        self.debug_validate();
+        Ok(ImprintReport {
+            edge: circle_edge,
+            faces: vec![face, disc_face],
+        })
+    }
+
     /// Imprint an OPEN curve crossing `face` from one boundary point to
     /// another (the SSI of two bounded planar faces is such a segment).
     /// The curve's endpoints must lie on the face's outer-loop edges
@@ -513,6 +606,122 @@ impl Body {
             ))
     }
 
+    /// All-crossings variant of [`find_curve_seam_line_crossing`]: returns
+    /// EVERY place where `curve` crosses a line boundary edge of `face`
+    /// (the periodic seam-slit generatrix of a Cylinder or Cone). Used by
+    /// `build_seam_children` to collect N(C) from both operands' periodic
+    /// seams. A closed conic crosses the slit 0 or 2 times; an open arc
+    /// crosses 0 or 1 times; but we collect all distinct crossings above
+    /// the tolerance threshold.
+    ///
+    /// Algorithm: same coarse-scan + ternary refinement as the single
+    /// variant, but we do NOT keep only the best -- we keep ALL local
+    /// minima that pass the distance tolerance, deduplicating by parameter
+    /// (within 1/N).
+    pub(crate) fn find_all_curve_seam_line_crossings(
+        &self,
+        face: FaceKey,
+        curve: &Curve3,
+        tol: f64,
+    ) -> Vec<(crate::entity::EdgeKey, Vec3, f64)> {
+        let loops = self
+            .faces
+            .get(face)
+            .map(|f| f.loops.clone())
+            .unwrap_or_default();
+        const N: usize = 360;
+        let inv_n = 1.0 / N as f64;
+        let mut results: Vec<(crate::entity::EdgeKey, Vec3, f64)> = Vec::new();
+
+        for lk in loops {
+            let Some(entry) = self.loops.get(lk).and_then(|l| l.fin) else {
+                continue;
+            };
+            let mut cur = entry;
+            loop {
+                if let Some(ek) = self.fins.get(cur).map(|f| f.edge)
+                    && let Some(e) = self.edges.get(ek)
+                {
+                    let is_line = matches!(
+                        e.curve.and_then(|(ck, _)| self.curves.get(ck)),
+                        Some(Curve3::Line(_)) | None
+                    );
+                    let a = self.vertices.get(e.bounds.0).map(|v| v.point);
+                    let b = self.vertices.get(e.bounds.1).map(|v| v.point);
+                    if is_line && let (Some(a), Some(b)) = (a, b) {
+                        let dist_at = |t: f64| {
+                            crate::boolean::seg_dist3(
+                                crate::boolean::curve_point(curve, t.rem_euclid(1.0)),
+                                a,
+                                b,
+                            )
+                        };
+                        // Coarse scan: collect all local minima (samples that
+                        // are <= both their circular neighbors). This finds
+                        // every valley in the distance function regardless of
+                        // absolute value.
+                        let dists: Vec<f64> =
+                            (0..N).map(|i| dist_at(i as f64 * inv_n)).collect();
+                        let mut candidates: Vec<f64> = Vec::new();
+                        for i in 0..N {
+                            let t0 = i as f64 * inv_n;
+                            let d0 = dists[i];
+                            let dprev = dists[(i + N - 1) % N];
+                            let dnext = dists[(i + 1) % N];
+                            // Local minimum: this sample is <= both neighbours.
+                            if d0 <= dprev && d0 <= dnext {
+                                candidates.push(t0);
+                            }
+                        }
+                        // Ternary-refine each candidate and keep those within tol.
+                        for t0 in candidates {
+                            let (mut lo, mut hi) = (t0 - inv_n, t0 + inv_n);
+                            for _ in 0..80 {
+                                let m1 = lo + (hi - lo) / 3.0;
+                                let m2 = hi - (hi - lo) / 3.0;
+                                if dist_at(m1) <= dist_at(m2) {
+                                    hi = m2;
+                                } else {
+                                    lo = m1;
+                                }
+                            }
+                            let t = (0.5 * (lo + hi)).rem_euclid(1.0);
+                            let pp = crate::boolean::curve_point(curve, t);
+                            let d = crate::boolean::seg_dist3(pp, a, b);
+                            if d <= tol {
+                                // Dedup: skip if we already have a result within
+                                // 2/N of this t (avoids double-counting the same
+                                // crossing found on adjacent samples).
+                                let already = results.iter().any(|(_, _, rt)| {
+                                    let dt =
+                                        (t - rt).abs().min(1.0 - (t - rt).abs().min(1.0));
+                                    dt < 2.0 * inv_n
+                                });
+                                if !already {
+                                    let ab = b - a;
+                                    let s = if ab.dot(ab) > 1e-300 {
+                                        ((pp - a).dot(ab) / ab.dot(ab)).clamp(0.0, 1.0)
+                                    } else {
+                                        0.0
+                                    };
+                                    results.push((ek, a + ab * s, t));
+                                }
+                            }
+                        }
+                    }
+                }
+                let Some(nx) = self.fins.get(cur).map(|f| f.next) else {
+                    break;
+                };
+                cur = nx;
+                if cur == entry {
+                    break;
+                }
+            }
+        }
+        results
+    }
+
     /// Imprint an encircling NON-planar NURBS seam on a cylinder lateral by
     /// the periodic-domain band split (dossier 64 Q2.2): split the seam slit
     /// at the wrap's crossing S, then `mef` the wrap edge between the TWO fins
@@ -677,6 +886,62 @@ impl Body {
         Ok(vec![r1e, r2e])
     }
 
+    /// Find the line edge of `face`'s boundary that is closest to `p`,
+    /// and return its key along with `p` projected onto the edge. Returns
+    /// None if no line edge is within `tol` of `p`.
+    fn find_closest_line_edge(
+        &self,
+        face: FaceKey,
+        p: Vec3,
+        tol: f64,
+    ) -> Option<(crate::entity::EdgeKey, Vec3)> {
+        let loops = self
+            .faces
+            .get(face)
+            .map(|f| f.loops.clone())
+            .unwrap_or_default();
+        let mut best: Option<(crate::entity::EdgeKey, Vec3, f64)> = None;
+        for lk in loops {
+            let Some(entry) = self.loops.get(lk).and_then(|l| l.fin) else {
+                continue;
+            };
+            let mut cur = entry;
+            loop {
+                if let Some(ek) = self.fins.get(cur).map(|f| f.edge)
+                    && let Some(e) = self.edges.get(ek)
+                {
+                    let is_line = matches!(
+                        e.curve.and_then(|(ck, _)| self.curves.get(ck)),
+                        Some(Curve3::Line(_)) | None
+                    );
+                    let va = self.vertices.get(e.bounds.0).map(|v| v.point);
+                    let vb = self.vertices.get(e.bounds.1).map(|v| v.point);
+                    if is_line && let (Some(a), Some(b)) = (va, vb) {
+                        let d = crate::boolean::seg_dist3(p, a, b);
+                        if d <= tol && best.is_none_or(|(_, _, bd)| d < bd) {
+                            let ab = b - a;
+                            let proj = if ab.dot(ab) > 1e-300 {
+                                let s = ((p - a).dot(ab) / ab.dot(ab)).clamp(0.0, 1.0);
+                                a + ab * s
+                            } else {
+                                a
+                            };
+                            best = Some((ek, proj, d));
+                        }
+                    }
+                }
+                let Some(nx) = self.fins.get(cur).map(|f| f.next) else {
+                    break;
+                };
+                cur = nx;
+                if cur == entry {
+                    break;
+                }
+            }
+        }
+        best.map(|(e, p, _)| (e, p))
+    }
+
     /// Imprint a CLOSED planar curve that CROSSES a boundary line edge
     /// of `face` (a cylinder's vertical seam): split the seam at the
     /// crossing point P, then base the closed curve edge at P (`mef`
@@ -780,6 +1045,134 @@ impl Body {
             if let Some(e) = self.edges.get_mut(arc) {
                 e.curve = Some((ckey, true));
                 e.arc_sweep = Some(core::f64::consts::PI);
+            }
+            let radial = self
+                .edges
+                .get(arc)
+                .map(|e| e.radial.clone())
+                .unwrap_or_default();
+            for fk in radial {
+                if let Some(f) = self.fins.get_mut(fk) {
+                    f.pcurve = Some((pkey, true));
+                }
+            }
+        }
+        if let Some((sk, sense)) = surf_key
+            && let Some(nf) = self.faces.get_mut(new_face)
+        {
+            nf.surface = Some((sk, sense));
+        }
+        self.debug_validate();
+        Ok(ImprintReport {
+            edge: arc1_edge,
+            faces: vec![face, new_face],
+        })
+    }
+
+    /// Canonical-node variant of `imprint_closed_curve_crossing`: instead of
+    /// computing P from `find_planar_seam_crossing`, uses the canonical node
+    /// list from `SeamCurve::children` (dossier 85 S3). For n=2 SubArcs,
+    /// P is whichever SubArc.lo is closest to a slit line edge of `face`
+    /// (this selects the correct arc for the current operand: SubArc[0].lo
+    /// for operand A's slit crossing, SubArc[1].lo for operand B's). Q is
+    /// the OTHER canonical node (the `hi` of the selected arc). Both P and Q
+    /// become vertices on the imprinted face; the cross-operand glue pairs
+    /// them by proximity. Returns Err(Precondition) when no arc's lo is near
+    /// a slit edge (falls back to standard arm; DECLINE-never-WRONG preserved).
+    pub(crate) fn imprint_closed_curve_crossing_canonical(
+        &mut self,
+        face: FaceKey,
+        curve: &Curve3,
+        arcs: &[crate::boolean::SubArc],
+        tol: f64,
+    ) -> Result<ImprintReport, TopoError> {
+        let surf = self.face_analytic_surface(face)?;
+        let (pcurve, _seam3) = self.curve_pcurve_on(face, curve, &surf, tol)?;
+        // Safety guard: for CIRCLE seams the standard arm checks for a
+        // double-crossing (sphere lens). We must preserve that guard here.
+        // If find_planar_seam_crossings finds 2 crossings, delegate to the
+        // double-crossing path.
+        if let Curve3::Circle(ci) = curve {
+            let (pt, n_vec) = closed_curve_plane(curve).ok_or(TopoError::Precondition(
+                "canonical crossing: non-planar circle",
+            ))?;
+            let crossings = self.find_planar_seam_crossings(face, pt, n_vec, tol.max(1e-7));
+            if crossings.len() == 2 {
+                return self.imprint_closed_curve_double_crossing(
+                    face,
+                    ci.clone(),
+                    &pcurve,
+                    &crossings,
+                    tol,
+                );
+            }
+            if crossings.is_empty() {
+                return self.imprint_closed_curve(face, curve, tol);
+            }
+        }
+        // Select the SubArc whose lo is on THIS face's slit edge. For
+        // cyl/plane: arc[0].lo = P_slit (the actual crossing, on the slit),
+        // arc[1].lo = P_antipodal (interior, not on any slit edge); the first
+        // match wins. For cyl/cyl: arc[0].lo = P_A (cyl-A slit) and
+        // arc[1].lo = P_B (cyl-B slit); each operand picks its own. The two
+        // canonical crossings are separated by ~radius distance, so a first-
+        // match scan is unambiguous within slit_tol.
+        let slit_tol = tol.max(1e-5);
+        let mut selected: Option<(usize, crate::entity::EdgeKey, Vec3)> = None;
+        for (i, arc) in arcs.iter().enumerate() {
+            if let Some((ek, proj)) = self.find_closest_line_edge(face, arc.lo, slit_tol) {
+                selected = Some((i, ek, proj));
+                break; // first match wins
+            }
+        }
+        let (arc_idx, crossed_edge, p_on_edge) =
+            selected.ok_or(TopoError::Precondition(
+                "canonical crossing: no slit edge near any canonical P",
+            ))?;
+        // Q is the other endpoint of the selected arc (the canonical node
+        // that the OTHER operand's slit crossing placed, shared to both).
+        let q = arcs[arc_idx].hi;
+        // Arc-sweep for each half: the canonical sub-arcs give the exact span
+        // in normalized [0,1] units (t_hi - t_lo). Multiply by TAU for
+        // radians. For the standard antipodal case both arcs are PI exactly.
+        // For cyl/cyl with non-antipodal crossings, the two spans differ and
+        // must be set correctly (they determine cyl_angular_span / band tess).
+        let sweep1 = (arcs[arc_idx].t_hi - arcs[arc_idx].t_lo).abs()
+            * core::f64::consts::TAU;
+        // arc2 is the complementary arc (Q back to P, wrapping around).
+        let other_idx = if arc_idx == 0 && arcs.len() > 1 { 1 } else { 0 };
+        let sweep2 = (arcs[other_idx].t_hi - arcs[other_idx].t_lo).abs()
+            * core::f64::consts::TAU;
+        // Split the seam line at the canonical P.
+        let se = self.split_edge(crossed_edge, p_on_edge)?;
+        let lp = self
+            .faces
+            .get(face)
+            .map(|f| f.loops.clone())
+            .ok_or(TopoError::StaleKey)?
+            .into_iter()
+            .find(|&l| self.loop_fins_ending_at_vertex(l, se.vertex).len() == 2)
+            .ok_or(TopoError::Precondition(
+                "canonical crossing: expected two seam fins at canonical P",
+            ))?;
+        let seam_fins = self.loop_fins_ending_at_vertex(lp, se.vertex);
+        let (fin_a, fin_b) = (seam_fins[0], seam_fins[1]);
+        // Spur arc1 (P -> Q) using the canonical Q.
+        let m = self.mev(MevSite::AfterFin(fin_a), q)?;
+        let arc1_edge = m.edge;
+        let fin_arc1_out = self.fin_ending_at_vertex(lp, m.vertex)?;
+        // Arc2 (Q -> P) closes the circle and splits the face.
+        let surf_key = self.faces.get(face).and_then(|f| f.surface);
+        let mef = self.mef(fin_arc1_out, fin_b, surf_key)?;
+        let arc2_edge = mef.edge;
+        let new_face = mef.face;
+        // Attach geometry: same as the standard arm but with computed sweeps.
+        let pkey = self.add_curve(Curve3::Nurbs(pcurve));
+        for (arc, sweep) in [(arc1_edge, sweep1), (arc2_edge, sweep2)] {
+            let ckey = self.add_curve(curve.clone());
+            if let Some(e) = self.edges.get_mut(arc) {
+                e.curve = Some((ckey, true));
+                e.arc_sweep = Some(sweep);
             }
             let radial = self
                 .edges

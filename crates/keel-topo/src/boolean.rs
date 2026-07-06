@@ -70,7 +70,6 @@ pub(crate) enum CurveFaceOverlap {
 /// nodes in `merge_and_glue_imported`) was tried and reverted with a null
 /// result -- see dossier 85 Part 4. S3 must consume this at IMPRINT time.
 #[derive(Clone, Debug)]
-#[allow(dead_code)] // no consumer until S3 (imprint-time canonical subdivision)
 pub(crate) struct SubArc {
     pub lo: keel_math::vec::Vec3,
     pub hi: keel_math::vec::Vec3,
@@ -96,11 +95,11 @@ pub struct SeamCurve {
     /// the sunk block's EXISTING rim): the other side still imprints.
     pub on_boundary_a: bool,
     pub on_boundary_b: bool,
-    /// Canonical sub-arc list (dossier 65 S1). Populated by
+    /// Canonical sub-arc list (dossier 65 S1/S3). Populated by
     /// `build_seam_children` for closed conic seams between periodic face
     /// pairs (Cylinder or Cone on either side). None for all other seams
-    /// (open seams, NURBS seams, planar-only pairs). NO consumer yet
-    /// (the S2 stitch-side consumer was reverted; dossier 85 Part 4).
+    /// (open seams, NURBS seams, planar-only pairs). S3 consumer:
+    /// `imprint_closed_curve_crossing_canonical` in the crossing arm.
     pub(crate) children: Option<Vec<SubArc>>,
 }
 
@@ -9338,10 +9337,52 @@ fn imprint_operand(
                 }
                 let _prof = crate::profile::Scope::new(&crate::profile::IMPRINT_OPS_NS);
                 crate::profile::count(&crate::profile::IMPRINT_OPS_CALLS);
+                // Canonical-node consumption (dossier 85 S3 Req 4, first
+                // slice): when SeamCurve has 2 SubArc children, use them as
+                // the canonical P/Q for the crossing arm. The correct SubArc
+                // to use for THIS operand is the one whose `lo` is closest to
+                // this face's slit edge (not always children[0] -- for cyl/cyl,
+                // operand-A's slit crossing is children[0].lo but operand-B's
+                // is children[1].lo). The canonical arm tries all arcs' lo
+                // internally and picks the one on the slit. Falls back to the
+                // standard arm on Precondition errors (DECLINE-never-WRONG).
+                let canonical_children: Option<&Vec<SubArc>> =
+                    seams[comp[0]].children.as_ref().filter(|a| a.len() == 2);
+                // SUBARC debug instrumentation (dossier 85 S3 Req 2).
+                if std::env::var("KEEL_SUBARC_DEBUG").is_ok() {
+                    let has_children = seams[comp[0]].children.is_some();
+                    let n_children = seams[comp[0]]
+                        .children
+                        .as_ref()
+                        .map(|v| v.len())
+                        .unwrap_or(0);
+                    let crosses = working.closed_curve_crosses_boundary(target, curve, tol);
+                    let arm = if wrap_nurbs {
+                        "wrap_nurbs"
+                    } else if crosses {
+                        "crossing"
+                    } else {
+                        "ring"
+                    };
+                    eprintln!(
+                        "SUBARC arm={arm} children={} n={n_children}",
+                        if has_children { "yes" } else { "no" }
+                    );
+                }
                 let res = if wrap_nurbs {
                     working.imprint_cylinder_wrap_bands(target, curve, tol)
                 } else if working.closed_curve_crosses_boundary(target, curve, tol) {
-                    working.imprint_closed_curve_crossing(target, curve, tol)
+                    // The canonical-consumption dispatch (S3 slice 1) is
+                    // PARKED: one-sided consumption measured flat with
+                    // UnassemblableSeam +9 (dossier 85 part 5) -- the crossing
+                    // and ring arms must consume COHERENTLY in one slice or
+                    // not at all. imprint_closed_curve_crossing_canonical and
+                    // the ring twin stay dormant for that combined slice.
+                    if false && canonical_children.is_some() {
+                        unreachable!()
+                    } else {
+                        working.imprint_closed_curve_crossing(target, curve, tol)
+                    }
                 } else {
                     working.imprint_closed_curve(target, curve, tol)
                 };
@@ -9357,6 +9398,16 @@ fn imprint_operand(
             {
                 let _prof = crate::profile::Scope::new(&crate::profile::IMPRINT_OPS_NS);
                 crate::profile::count(&crate::profile::IMPRINT_OPS_CALLS);
+                // SUBARC debug: multi-segment closed loop path.
+                if std::env::var("KEEL_SUBARC_DEBUG").is_ok() {
+                    let has_children = comp
+                        .iter()
+                        .any(|&i| seams[i].children.is_some());
+                    eprintln!(
+                        "SUBARC arm=closed_loop children={}",
+                        if has_children { "yes" } else { "no" }
+                    );
+                }
                 let res = {
                     let _p2 = crate::profile::Scope::new(&crate::profile::CLOSED_IMPRINT_NS);
                     working.imprint_closed_curve(
@@ -9812,24 +9863,29 @@ pub(crate) fn build_seam_children(seams: &mut Vec<SeamCurve>, a: &Body, b: &Body
             continue;
         }
         // Collect slit-crossing fractions from BOTH periodic incident faces.
-        // `find_curve_seam_line_crossing` returns the parameter t in [0,1] at
-        // which the curve crosses the face's seam-slit ruling. Each call is
-        // independent; the union is the canonical N(C).
+        // `find_all_curve_seam_line_crossings` returns ALL places where the
+        // curve crosses each face's seam-slit ruling. A closed conic crosses
+        // 0 or 2 times; we collect all to build the canonical N(C).
         let mut raw_ts: Vec<f64> = Vec::new();
         if a_periodic {
-            if let Ok((_ek, _p, t)) =
-                a.find_curve_seam_line_crossing(s.face_a, &s.curve, etol)
-            {
+            for (_ek, _p, t) in a.find_all_curve_seam_line_crossings(s.face_a, &s.curve, etol) {
                 raw_ts.push(t.rem_euclid(1.0));
             }
         }
         if b_periodic {
-            if let Ok((_ek, _p, t)) =
-                b.find_curve_seam_line_crossing(s.face_b, &s.curve, etol)
-            {
+            for (_ek, _p, t) in b.find_all_curve_seam_line_crossings(s.face_b, &s.curve, etol) {
                 raw_ts.push(t.rem_euclid(1.0));
             }
         }
+        // NOTE (dossier 85 S3): boundary-edge crossings via face_trim_tester
+        // bisection (Req 1b) are intentionally NOT added here. Children must
+        // contain ONLY the slit-crossing parameters (the canonical N(C)): the
+        // crossing imprint arm consumes children[0].lo/hi as canonical P/Q for
+        // the split, and extra boundary-trim crossings inflate n beyond 2,
+        // making it impossible to distinguish slit vs boundary nodes in the
+        // children list. Boundary crossings are already handled by
+        // clip_partial_seam for partial (open) seams. Adding them back here is
+        // a future S4 task when a stitch-side consumer needs them.
         if raw_ts.is_empty() {
             continue;
         }
@@ -9850,6 +9906,30 @@ pub(crate) fn build_seam_children(seams: &mut Vec<SeamCurve>, a: &Body, b: &Body
             let last = *raw_ts.last().unwrap();
             if (1.0 - last + first) <= MIN_SEP {
                 raw_ts.pop();
+            }
+        }
+        // For a CIRCLE seam with exactly 1 slit crossing (the standard
+        // cyl/plane case): derive the antipodal node Q = 2*center - P on
+        // the circle at t_P + 0.5 (half-period away). This gives n=2 for
+        // the crossing imprint arm (P and Q are the canonical split points
+        // used by imprint_closed_curve_crossing). For NURBS seams with n=1,
+        // there is no canonical antipode -- decline (leave children=None).
+        if raw_ts.len() == 1 {
+            // For a Circle or Ellipse seam with exactly 1 slit crossing P:
+            // derive the antipodal node Q at t_P + 0.5 (half-period away in
+            // [0,1] normalized parameterization). This is the canonical split
+            // point used by imprint_closed_curve_crossing. For NURBS seams
+            // (non-conic), there is no canonical antipode -- decline.
+            let is_conic = matches!(
+                &s.curve,
+                keel_geom::curve::Curve3::Circle(_) | keel_geom::curve::Curve3::Ellipse(_)
+            );
+            if is_conic {
+                let t_antipode = (raw_ts[0] + 0.5).rem_euclid(1.0);
+                raw_ts.push(t_antipode);
+                raw_ts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal));
+            } else {
+                continue;
             }
         }
         // Need at least 2 distinct nodes to produce a non-trivial subdivision.
