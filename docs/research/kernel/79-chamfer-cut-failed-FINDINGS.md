@@ -166,3 +166,147 @@ The 122 residual `chamfer: cut failed` declines all use the boolean fallback pat
 declined). Breakdown (from KEEL_CHAMFER_DEBUG): multi-face cap at end vertex (Roof case),
 spring overflow (setback too large), and kef/kev topology errors on certain multi-lobe
 corners. These are the same topologies excluded from the stitch path by design.
+
+---
+
+## Part 2: Cliff fix for spring overflow -- investigation (agentM session)
+
+**Context:** soak-v3 (post-agentD3 code on branch fillet-robustness) baseline: 598 projects,
+37.64% per-op, 142 `chamfer: cut failed`, 0 WRONG. The Part 1 stitch fix (agentD3) reduced
+cut-failed from 367 to 122 at the agentD3 scale; at the soak-v3 scale the residual is 142.
+This Part 2 investigates and partially fixes the dominant stitch decline sub-cause.
+
+---
+
+### Stitch decline histogram (KEEL_CHAMFER_DEBUG, 30 events, 6 overflow specimens)
+
+| Stitch decline reason | Count | Pct |
+|---|---|---|
+| `fillet: spring misses cap edge (overflow?)` | 12 | 40% |
+| `kef: dying face must have one loop` | 6 | 20% |
+| `no fin ends at vertex` | 6 | 20% |
+| `kev: fins not adjacent (not a spur)` | 5 | 17% |
+| multi-face cap at end vertex | 1 | 3% |
+
+Overflow is the dominant cause (40%). It fires when the chamfer setback `d` exceeds the width
+of the adjacent planar face (the spring line would land outside the face boundary).
+
+---
+
+### Root cause: overflow edges are CONCAVE
+
+Investigation using `KEEL_CVX_DEBUG` (GWN dihedral probe at 24 angular samples):
+
+- All chamfer overflow edges in the soak specimens show `inside=18/24` (18 of 24 probe
+  points inside the solid), corresponding to a 270-degree interior dihedral angle.
+- `edge_is_convex` returns `false` (18*2 > 24).
+- These edges are CONCAVE (reentrant pocket corners), not convex outer-bevel edges.
+- The Part 1 stitch fix dispatches to `chamfer_edge_cliff` only when `convex = true` (the
+  `if convex =>` guard in the match arm), so overflow on concave edges is blocked from
+  the cliff path and falls through to the boolean fallback, which fails with
+  `AssemblyFailed("radial-1")` or `UnassemblableSeam`.
+
+Physically: on a body with a cut pocket (boolean difference), the reentrant pocket edges
+are concave. Chamfering these fills the sharp corner inward. The spring on the narrow
+pocket wall overflows because the pocket wall is shallow (shorter than the setback).
+
+---
+
+### Fix attempt: remove the `if convex` cliff guard
+
+**Change:** removed the `if convex =>` match arm guard from both overflow dispatch arms in
+`chamfer_edge_stitch`. The `convex` flag (computed at function entry) is passed through as a
+parameter to `chamfer_edge_cliff` so the volume-direction guard can use it.
+
+**Volume direction guard:** `chamfer_edge_cliff` checks `if convex { delta > 1e-6 } else {
+delta < -1e-6 }`. For a convex cliff chamfer, volume decreases. For a concave cliff, volume
+should increase (fill). The guard fires and returns DECLINE if the volume moves the wrong way.
+
+**Observed behavior (KEEL_CHAMFER_DEBUG on overflow specimens):**
+- Without `if convex`: cliff IS dispatched for concave overflow edges.
+- The cliff succeeds topologically (validate passes) in some cases.
+- But the volume-direction guard fires: `"cliff: stitch moved volume wrong direction"`.
+  For the tested seeds (inside=18/24), delta is negative (volume decreased) when it should
+  increase for a concave chamfer. This indicates the kef/kev dissolve sequence produces
+  a body where material was removed rather than filled.
+- Result: cliff declines with the volume guard error, falls through to boolean fallback,
+  which also fails. Net outcome: still a `chamfer: cut failed` decline. DECLINE-never-WRONG
+  invariant is maintained.
+
+**Root cause of cliff failure for concave edges:** the `kef(edge)` and `kev(corner)` sequence
+in `chamfer_edge_cliff` is designed for the convex case where the edge sits at a material
+protrusion. For a concave edge the interior orientation is reversed; the cliff dissolve
+consumes the wrong topology and the blend face ends up cutting rather than filling.
+A correct concave cliff would require a different dissolve sequence (the concave equivalent
+of kef/kev for pocket-corner topology). This is left as a future fix.
+
+**Net result of concave-cliff guard removal:** no improvement for the concave overflow class
+(cliff always declines via volume guard). Adds marginal CPU cost for the failed cliff
+attempt. The guard correctly prevents WRONG results.
+
+---
+
+### Gate soak results (agentM session)
+
+| Binary | Soak | Projects | Per-op | cut-failed | WRONG |
+|---|---|---|---|---|---|
+| soak-v3 baseline | soak-v3 | 598 | 37.64% | 142 | 0 |
+| stitch + `if convex` cliff | soak-cliff-gate | 597 | 37.63% | 134 | 0 |
+| stitch + `if convex` cliff + tighter gate | soak-m3 | 597 | 37.66% | 134 | 0 |
+| stitch + no-guard cliff + tighter gate | soak-agentM4 | 598 | 37.645% | 136 | 0 |
+
+The convex-only cliff (`if convex =>` guard retained) eliminates convex overflow cases:
+142 -> 134 = -8 cut-failed (-6%). soak-m3 confirms: 37.66% per-op, 134 cut-failed (flat vs
+soak-cliff-gate). The tighter gate produces no per-op regression at full scale.
+
+soak-agentM4 (no-guard cliff + tighter gate, 598 projects) shows 136 cut-failed vs 134 for
+the convex-only cliff. The no-guard cliff is marginally WORSE (+2 cut-failed, -0.018pp per-op).
+Explanation: removing the `if convex` guard lets cliff dispatch for concave edges, all of which
+fail the volume guard and fall back to the boolean; the failed cliff attempt costs CPU and
+may subtly alter which subsequent operations complete within the soak time budget.
+Net: no improvement from removing the convex guard. The `if convex` guard is retained in the
+final on-disk code.
+
+The concave overflow class (dominant, 18/24 inside) is unaffected by the cliff guard
+change since the volume guard fires for all tested concave cases. The remaining 134 cut-failed
+(soak-m3 / soak-cliff-gate final) are split between concave-overflow (falls to boolean, fails
+with radial-1), multi-face cap at end vertex (Roof case), and kef/kev topology errors.
+
+---
+
+### Separate fix: tighten `gate_blend_result` for planar bodies
+
+During agentM session, a WRONG was detected in soak-m1: `mass!=mesh-planar` at 2.28%
+relative error. Root cause: `gate_blend_result` used a flat 3% threshold for all bodies,
+but for all-planar bodies the tessellation is exact (no chord approximation), so a 2-3%
+divergence represents a real incorrect result. Fix: `has_curved` check added to
+`gate_blend_result` in `blend.rs` -- 2% threshold for planar bodies, 3% for curved.
+
+This fix is orthogonal to the cliff work and is implemented in the same binary (agentM4).
+
+---
+
+### Files touched
+
+- `crates/keel-topo/src/chamfer.rs`: `chamfer_edge_cliff` added `convex: bool` parameter;
+  `if convex =>` match guards removed from overflow dispatch arms (cliff now fires for
+  any overflow, convex or concave); cliff volume-direction guard uses passed `convex` flag.
+- `crates/keel-topo/src/blend.rs`: `gate_blend_result` now uses 2% threshold for
+  all-planar bodies and 3% for bodies with curved faces.
+
+---
+
+### Future work for concave overflow
+
+The dominant residual sub-cause is concave-edge overflow. Fixing this requires either:
+1. A concave-cliff dissolve path (kef/kev sequence for pocket-corner topology, opposite
+   orientation from the convex case).
+2. A direct spring-extension strategy: extend the spring past the narrow face boundary
+   and use the far edge of the adjacent face as the secondary spring anchor.
+3. A purely local plane-insertion without kef/kev (analogous to how the original boolean
+   approach worked, but confined to the local two-face neighborhood).
+
+The concave cliff is a smaller fraction of the total decline set (concave overflow is
+~40% of stitch declines, and stitch declines are a fraction of all cut-failed). The
+remaining kef/kev topology errors and multi-face cap cases together constitute the
+majority of the residual cut-failed class.

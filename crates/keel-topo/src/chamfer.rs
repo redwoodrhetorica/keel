@@ -149,13 +149,50 @@ impl Body {
         let spring_b = Line3::new(p0 + u2 * d2, t)
             .map_err(|_| TopoError::Precondition("chamfer: degenerate spring_b"))?;
 
+        let convex = self.edge_is_convex(edge).unwrap_or(true);
         let mut b = self.clone();
 
         // Phase 1: imprint the setback lines on each support face.
-        let (spring_a_edge, strip1, f1k, aa, ab) =
-            b.imprint_spring_line(face1, edge, v0, v1, &spring_a, n1)?;
-        let (spring_b_edge, strip2, _f2k, ba, bb) =
-            b.imprint_spring_line(face2, edge, v0, v1, &spring_b, n2)?;
+        // When a spring overflows (setback exceeds face width) on a CONVEX edge,
+        // dispatch to chamfer_edge_cliff which consumes the narrow face entirely
+        // and trims the chamfer to its far boundary edge. Mirrors fillet_edge_inner's
+        // cliff dispatch on the overflow error.
+        //
+        // Concave edges (reentrant pocket corners, inside=18/24 GWN probe) are NOT
+        // dispatched to cliff: the kef/kev dissolve sequence is designed for convex
+        // topology and produces volume removal rather than fill for concave edges,
+        // causing the volume-direction guard to fire. The concave overflow class
+        // falls through to the boolean fallback (future: concave dissolve path).
+        let spring_a_result = b.imprint_spring_line(face1, edge, v0, v1, &spring_a, n1);
+        let (spring_a_edge, strip1, f1k, aa, ab) = match spring_a_result {
+            Ok(v) => v,
+            Err(TopoError::Precondition("fillet: spring misses cap edge (overflow?)"))
+                if convex =>
+            {
+                // face1 is the narrow side; face2 is the wide side.
+                return self.chamfer_edge_cliff(
+                    edge, v0, v1, p0, t,
+                    face1, n1, face2, n2, u2, d2,
+                    convex,
+                );
+            }
+            Err(e) => return Err(e),
+        };
+        let spring_b_result = b.imprint_spring_line(face2, edge, v0, v1, &spring_b, n2);
+        let (spring_b_edge, strip2, _f2k, ba, bb) = match spring_b_result {
+            Ok(v) => v,
+            Err(TopoError::Precondition("fillet: spring misses cap edge (overflow?)"))
+                if convex =>
+            {
+                // face2 is the narrow side; face1 is the wide side.
+                return self.chamfer_edge_cliff(
+                    edge, v0, v1, p0, t,
+                    face2, n2, face1, n1, u1, d1,
+                    convex,
+                );
+            }
+            Err(e) => return Err(e),
+        };
 
         // Phase 2: split each cap face along the chamfer end line segment
         // (spring_a endpoint -> spring_b endpoint at each edge end vertex).
@@ -242,7 +279,6 @@ impl Body {
         let frame = Frame3::from_z(sa_foot, plane_normal)
             .map_err(|_| TopoError::Precondition("chamfer: bad plane frame"))?;
 
-        let convex = self.edge_is_convex(edge).unwrap_or(true);
         // The outward normal of the chamfer face (for a convex edge) must
         // point away from the body material -- in the same half-space as
         // the sum of the two support face normals (the corner bisector).
@@ -321,6 +357,200 @@ impl Body {
                 }
                 TopoError::Precondition("chamfer: cut failed")
             })
+    }
+
+    /// Overflow chamfer: the setback on `face_n` (the narrow face) exceeds
+    /// the face width. The chamfer plane spans from the spring line at `d_w`
+    /// on `face_w` (the wide face) to the far boundary edge of `face_n`.
+    /// `face_n` is consumed by the blend. Mirrors `fillet_edge_cliff` but
+    /// with a flat Plane3 blend surface instead of a cylinder.
+    ///
+    /// Preconditions enforced by the caller: edge is convex, both adjacent
+    /// faces are planar, `face_n` is the one whose spring overflows.
+    #[allow(clippy::too_many_arguments)]
+    fn chamfer_edge_cliff(
+        &self,
+        edge: EdgeKey,
+        v0: crate::entity::VertexKey,
+        v1: crate::entity::VertexKey,
+        p0: keel_math::vec::Vec3,
+        t: keel_math::vec::Vec3,
+        // Narrow face (overflow): its setback exceeds face width.
+        face_n: crate::entity::FaceKey,
+        n_n: keel_math::vec::Vec3,
+        // Wide face: spring imprint succeeds here.
+        face_w: crate::entity::FaceKey,
+        n_w: keel_math::vec::Vec3,
+        u_w: keel_math::vec::Vec3,
+        d_w: f64,
+        // Convexity of the original edge (passed from caller to avoid recomputing).
+        convex: bool,
+    ) -> Result<Body, TopoError> {
+        // Spring line on the wide face at setback d_w.
+        let spring_w = Line3::new(p0 + u_w * d_w, t)
+            .map_err(|_| TopoError::Precondition("cliff: degenerate spring"))?;
+
+        // Find the far boundary edge of face_n: the edge not incident to v0 or v1
+        // (i.e. the edge opposite the chamfer edge, across face_n's width).
+        let far_edge = self
+            .face_edge_set(face_n)
+            .into_iter()
+            .find(|&be| {
+                if be == edge {
+                    return false;
+                }
+                let Some(ed) = self.edges.get(be) else { return false };
+                ed.bounds.0 != v0
+                    && ed.bounds.0 != v1
+                    && ed.bounds.1 != v0
+                    && ed.bounds.1 != v1
+            })
+            .ok_or(TopoError::Precondition(
+                "cliff: no far edge on the narrow face",
+            ))?;
+
+        // Corners of the far edge: c0 near v0, c1 near v1 (by projection along t).
+        let (fk0, fk1) = self.edges.get(far_edge).ok_or(TopoError::StaleKey)?.bounds;
+        let fp0 = self.vertices.get(fk0).ok_or(TopoError::StaleKey)?.point;
+        let fp1 = self.vertices.get(fk1).ok_or(TopoError::StaleKey)?.point;
+        let p1 = self.vertices.get(v1).ok_or(TopoError::StaleKey)?.point;
+        // Assign c0 as the far-edge corner whose t-projection is closer to v0.
+        let (c0, c1) = if (fp0 - p0).dot(t).abs() <= (fp0 - p1).dot(t).abs() {
+            (fk0, fk1)
+        } else {
+            (fk1, fk0)
+        };
+
+        let mut b = self.clone();
+
+        // Imprint spring_w on the wide face only.
+        let (spring_w_edge, _strip_w, f_wk, ba, bb) =
+            b.imprint_spring_line(face_w, edge, v0, v1, &spring_w, n_w)?;
+
+        // Split each cap face with a straight end-line from spring end to far-edge corner.
+        // The cap at v0/v1 is the face adjacent to face_n's cap-side edge at v_corner
+        // (the boundary edge of face_n at v_corner other than the chamfer edge).
+        // This avoids requiring v_corner and far_corner to share a face directly (which
+        // may not hold in post-fillet bodies where v_corner topology was modified).
+        let split_cliff_cap = |b: &mut Body,
+                               v_corner: crate::entity::VertexKey,
+                               w_end: crate::entity::VertexKey,
+                               far_corner: crate::entity::VertexKey|
+         -> Result<(), TopoError> {
+            // Find face_n's cap-side edge at v_corner (not the chamfer edge, not far_edge).
+            let n_cap_edge = b
+                .face_edge_set(face_n)
+                .into_iter()
+                .find(|&be| {
+                    if be == edge || be == far_edge {
+                        return false;
+                    }
+                    let Some(ed) = b.edges.get(be) else { return false };
+                    ed.bounds.0 == v_corner || ed.bounds.1 == v_corner
+                })
+                .ok_or(TopoError::Precondition("cliff: no cap edge on narrow face"))?;
+            // The cap face is the face adjacent to n_cap_edge that is NOT face_n.
+            let cap = b
+                .faces_around_edge(n_cap_edge)
+                .into_iter()
+                .find(|f| *f != face_n)
+                .ok_or(TopoError::Precondition("cliff: no cap face at corner"))?;
+            let pw = b
+                .vertices
+                .get(w_end)
+                .map(|x| x.point)
+                .ok_or(TopoError::StaleKey)?;
+            let pc = b
+                .vertices
+                .get(far_corner)
+                .map(|x| x.point)
+                .ok_or(TopoError::StaleKey)?;
+            let end_dir = (pc - pw)
+                .try_normalize()
+                .ok_or(TopoError::Precondition("cliff: degenerate end line"))?;
+            let end_line = Curve3::Line(
+                Line3::new(pw, end_dir)
+                    .map_err(|_| TopoError::Precondition("cliff: bad end line"))?,
+            );
+            b.split_blend_cap(cap, w_end, far_corner, end_line)?;
+            Ok(())
+        };
+        split_cliff_cap(&mut b, v0, ba, c0)?;
+        split_cliff_cap(&mut b, v1, bb, c1)?;
+
+        // Dissolve: kef the chamfer edge (face_n is consumed into blend hole),
+        // then per-cap kill the residual stub and original corner spur.
+        b.kef(edge)?;
+        for (w_end, vk) in [(ba, v0), (bb, v1)] {
+            let stub = b
+                .edge_between(w_end, vk)
+                .ok_or(TopoError::Precondition("cliff: no spring stub"))?;
+            b.kef(stub)?;
+            // vk now hangs as a spur connected to the far-edge corner.
+            // Find any remaining edge incident to vk and kev it.
+            let spur = {
+                let eks: Vec<EdgeKey> = b.edges.iter().map(|(k, _)| k).collect();
+                eks.into_iter()
+                    .find(|&ek| {
+                        b.edges
+                            .get(ek)
+                            .map(|ed| ed.bounds.0 == vk || ed.bounds.1 == vk)
+                            .unwrap_or(false)
+                    })
+                    .ok_or(TopoError::Precondition("cliff: no corner spur"))?
+            };
+            b.kev(spur)?;
+        }
+
+        // The blend face is adjacent to spring_w_edge, on the side that is
+        // NOT the wide face's kept portion (f_wk).
+        let blend_face = b
+            .faces_around_edge(spring_w_edge)
+            .into_iter()
+            .find(|f| *f != f_wk)
+            .ok_or(TopoError::Precondition("cliff: no blend face"))?;
+
+        // Chamfer plane: the cross-section goes from face_n's far edge (u_n direction)
+        // to the spring_w line (u_w direction). Use the far edge midpoint for the
+        // u_n side so the plane is correctly oriented.
+        let far_mid = (fp0 + fp1) * 0.5;
+        let sw_foot = p0 + u_w * d_w;
+        // to_w = direction from face_n side to face_w spring (in the cross-section plane).
+        let to_w = (sw_foot - far_mid)
+            .try_normalize()
+            // Fallback: use u_w if the two points coincide (degenerate corner).
+            .unwrap_or(u_w);
+        // Plane normal: perpendicular to both t and to_w, outward from material.
+        let plane_normal = to_w
+            .cross(t)
+            .try_normalize()
+            .ok_or(TopoError::Precondition("cliff: degenerate plane normal"))?;
+        // Sense: plane_normal should be outward (same side as n_n + n_w, the corner bisector).
+        let outward_test = plane_normal.dot(n_n + n_w);
+        let sense = outward_test > 0.0;
+        let frame = Frame3::from_z(far_mid, plane_normal)
+            .map_err(|_| TopoError::Precondition("cliff: bad plane frame"))?;
+        b.attach_face_surface(
+            blend_face,
+            SurfaceGeom::Analytic(Surface3::Plane(Plane3::new(frame))),
+            sense,
+        );
+        b.attach_edge_curve(spring_w_edge, Curve3::Line(spring_w), true);
+
+        b.validate()
+            .map_err(|_| TopoError::Precondition("cliff: stitch result invalid"))?;
+        // Volume-direction guard (DECLINE-never-WRONG): cliff chamfer on a convex
+        // edge removes material (volume decreases); on a concave edge it adds.
+        // `convex` is passed from the caller (already computed via edge_is_convex).
+        if let (Ok(before), Ok(after)) = (self.mass_properties(), b.mass_properties()) {
+            let delta = after.volume - before.volume;
+            if if convex { delta > 1e-6 } else { delta < -1e-6 } {
+                return Err(TopoError::Precondition(
+                    "cliff: stitch moved volume wrong direction (mis-stitch guard)",
+                ));
+            }
+        }
+        Ok(b)
     }
 }
 

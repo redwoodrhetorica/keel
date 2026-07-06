@@ -1870,7 +1870,24 @@ impl Body {
         }
         let mesh = b.mesh_volume();
         let rel = (mass - mesh).abs() / (1.0 + mass.abs());
-        if rel > 0.03 {
+        // For all-planar bodies (no curved faces) the tessellation is EXACT
+        // (no chord approximation), so mass and mesh must agree to within
+        // floating-point noise. Tighten the gate to 2% to catch cases the
+        // 3% curved-body threshold would silently pass (the mass!=mesh-planar
+        // WRONG class). The 2% matches the realsoak oracle's planar criterion.
+        let has_curved = b.faces.iter().any(|(fk, _)| {
+            // Mirror the oracle's curved_face_count logic: faces with no surface
+            // are NOT curved; only faces with a non-planar surface are curved.
+            match b.face_surface_geom(fk) {
+                None => false,
+                Some(crate::entity::SurfaceGeom::Analytic(
+                    keel_geom::surface::Surface3::Plane(_),
+                )) => false,
+                Some(_) => true,
+            }
+        });
+        let tol = if has_curved { 0.03 } else { 0.02 };
+        if rel > tol {
             return Err(TopoError::Precondition(
                 "blend: result mass != mesh (post-gate)",
             ));
