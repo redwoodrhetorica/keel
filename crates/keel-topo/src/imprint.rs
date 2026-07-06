@@ -418,7 +418,7 @@ impl Body {
     /// (crossed line edge, the crossing projected onto that line, the curve
     /// parameter t in [0,1) at the crossing). The non-planar dual of
     /// `find_planar_seam_crossing`.
-    fn find_curve_seam_line_crossing(
+    pub(crate) fn find_curve_seam_line_crossing(
         &self,
         face: FaceKey,
         curve: &Curve3,

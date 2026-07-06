@@ -263,3 +263,92 @@ the SUB-EDGE LIST the interface. Staged plan, each stage T1-gated:
 Estimated at 4-8 agent-days with the discipline above. S2 is the highest
 expected value: it attacks pairing at the layer where both operands are
 finally visible together, which is where every bounced slice was blind.
+
+## Part 4 (agentS): S1/S2 execution results (2026-07)
+
+Executed stages S1 and S2 of the Part-3 work-order. S1 landed and stays;
+S2 was implemented, T1-gated, produced a NULL result, and was REVERTED per
+the gate criteria. Failures stayed 0 throughout (DECLINE-never-WRONG held).
+
+### S1: landed (kept in tree)
+
+- `SubArc` struct (lo/hi 3D node points + t_lo/t_hi normalized curve
+  params) and `SeamCurve::children: Option<Vec<SubArc>>` in boolean.rs.
+- `build_seam_children(seams, a, b, tol)`: for CLOSED seams where either
+  operand's face is periodic (Cylinder/Cone), collects each periodic
+  operand's slit crossing via `find_curve_seam_line_crossing` (made
+  pub(crate) in imprint.rs), snaps 1D per dossier 65 Q2 (sort + sweep,
+  MIN_SEP 1e-6, periodic wrap dedup), builds the ordered sub-arc list
+  when >= 2 distinct nodes exist. Called in `assemble_boolean` after seam
+  filtering, before either `imprint_operand`.
+- Gate S1 PASSED: suite green; 100-project smoke failures=0, per-op
+  identical to baseline 37.66% (no consumer, byte-identical as designed).
+- Known incompleteness accepted for the slice: (a) only ONE slit crossing
+  per operand is collected (the finder returns the first crossing; a
+  closed curve crosses a periodic slit an even number of times, typically
+  2); (b) boundary-edge crossings via the face_trim_tester bisection were
+  NOT implemented. So N(C) as built is a SUBSET of the true dossier-65
+  node union.
+
+### S2: implemented, T1 null, REVERTED
+
+Implementation (now removed): `child_nodes: &[Vec3]` side-table threaded
+assemble_boolean -> stitch_by_import -> finalize_imported_assembly ->
+finalize_imported_assembly_glued -> merge_and_glue_imported (all other
+callers passed `&[]`); inside merge_and_glue_imported, BEFORE the
+subdivision_align loop, each child node not already a vertex was injected
+onto any radial-1 edge containing it interiorly (split_edge_raw +
+arc_sweep propagation, same mechanics as the align loop).
+
+T1 gate (soak-agentS-T1b, 598 projects, seed 1, fresh binary):
+
+| metric            | S1+S2  | baseline | verdict            |
+|-------------------|--------|----------|--------------------|
+| failures          | 0      | 0        | held               |
+| per-op            | 37.66% (3729/9902) | 37.66% | identical |
+| radial-1 declines | 2896   | 2895     | did NOT drop       |
+| UnassemblableSeam | 615    | 610      | +5 (marginal rise) |
+
+Gate rule: radial-1 must drop and UnassemblableSeam must not rise.
+Verdict: REVERT S2. Reverted cleanly (plumbing + injection pass removed;
+suite 375/375 green post-revert; S1 kept, consumer-less, with
+`#[allow(dead_code)]` on SubArc until S3).
+
+### Why S2 nulled (the finding that matters)
+
+1. **The injected nodes already exist as vertices at stitch time.** Every
+   node in N(C) as built comes from SOME operand's own slit crossing, and
+   that operand already materialized a vertex there during its imprint.
+   After the coincident-vertex merge, the injection pass's `already`
+   check short-circuits; and for the genuinely one-sided cases the
+   EXISTING subdivision_align loop already splits dangling edges at any
+   merged interior vertex. S2's pass was therefore (almost) a subset of
+   behavior the stitch already has. The tiny deltas (+1 radial-1, +5
+   UnassemblableSeam) show it fired occasionally and was net-marginally
+   harmful, never helpful.
+2. **The divorce is upstream of the stitch.** By merge_and_glue time each
+   operand's closed-curve imprint arm has already built FACES bounded by
+   its own subdivision. When the two subdivisions disagree beyond vtol in
+   endpoint GEOMETRY (not merely in refinement), or disagree in topology
+   (wrap-band pair vs ring), no stitch-time vertex injection can repair
+   the pairing. This is direct evidence for the Part-3 thesis: the
+   canonical sub-edge list must be consumed at IMPRINT time (S3), not
+   patched in at stitch time.
+
+### What S3 needs (concrete, from this evidence)
+
+1. **Complete N(C) first.** An all-crossings variant of
+   find_curve_seam_line_crossing (a closed conic crosses the slit 0 or 2
+   times; return both), plus the boundary-edge crossings via the
+   face_trim_tester bisection pattern from clip_partial_seam. Without the
+   full union the arms cannot converge on identical endpoints.
+2. **Arms take split PARAMETERS from children.** Per Part 3 S3: each
+   closed-curve arm (ring, crossing pair, wrap bands, milling slot) keeps
+   its own topology but, when `children` is Some, splits at the canonical
+   t-values / 3D points EXACTLY (use SubArc.lo/hi verbatim, no per-arm
+   recomputation), so both operands materialize bitwise-shared endpoints
+   and the existing vertex merge pairs them. One arm per slice, T1 each.
+3. **Instrument before trusting.** Add a debug counter for "children
+   present but arm ignored it" and "children consumed" per arm; the S2
+   null shows aggregate soak numbers alone cannot distinguish a
+   no-op-by-construction from a genuine fix.

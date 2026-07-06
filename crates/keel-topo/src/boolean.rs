@@ -61,6 +61,23 @@ pub(crate) enum CurveFaceOverlap {
     Partial,
 }
 
+/// One sub-arc of a closed conic seam's canonical subdivision (dossier 65
+/// S1). lo and hi are the 3D node points bounding this sub-arc; t_lo and
+/// t_hi are the corresponding normalized [0,1] parameter values on the
+/// seam curve (curve_point(curve, t) convention). Built by
+/// `build_seam_children` before either `imprint_operand` runs. No consumer
+/// yet: the S2 stitch-side consumer (splitting radial-1 edges at child
+/// nodes in `merge_and_glue_imported`) was tried and reverted with a null
+/// result -- see dossier 85 Part 4. S3 must consume this at IMPRINT time.
+#[derive(Clone, Debug)]
+#[allow(dead_code)] // no consumer until S3 (imprint-time canonical subdivision)
+pub(crate) struct SubArc {
+    pub lo: keel_math::vec::Vec3,
+    pub hi: keel_math::vec::Vec3,
+    pub t_lo: f64,
+    pub t_hi: f64,
+}
+
 /// One intersection curve localized to the face pair that produced it.
 #[derive(Clone, Debug)]
 pub struct SeamCurve {
@@ -79,6 +96,12 @@ pub struct SeamCurve {
     /// the sunk block's EXISTING rim): the other side still imprints.
     pub on_boundary_a: bool,
     pub on_boundary_b: bool,
+    /// Canonical sub-arc list (dossier 65 S1). Populated by
+    /// `build_seam_children` for closed conic seams between periodic face
+    /// pairs (Cylinder or Cone on either side). None for all other seams
+    /// (open seams, NURBS seams, planar-only pairs). NO consumer yet
+    /// (the S2 stitch-side consumer was reverted; dossier 85 Part 4).
+    pub(crate) children: Option<Vec<SubArc>>,
 }
 
 impl Body {
@@ -6493,7 +6516,7 @@ fn assemble_boolean(
     // smaller than the hub): the bore circle on the fused z=interface plane
     // lies in that annulus's hole, so it must not imprint there. (Planar
     // carriers only; a curved host keeps the AABB/full-lateral behavior.)
-    let seams: Vec<SeamCurve> = seams
+    let mut seams: Vec<SeamCurve> = seams
         .iter()
         .filter(|s| {
             !((!s.on_boundary_a && seam_outside_planar_region(a, s.face_a, s))
@@ -6501,6 +6524,11 @@ fn assemble_boolean(
         })
         .cloned()
         .collect();
+    // S1 (dossier 65): populate SeamCurve::children for closed conic seams
+    // between periodic face pairs. No consumer yet (the S2 stitch-side
+    // consumer was tried and reverted; see dossier 85 Part 4) --
+    // byte-identical behavior.
+    build_seam_children(&mut seams, a, b, tol);
     let seams = &seams[..];
     let (ia, ib) = {
         let _prof = crate::profile::Scope::new(&crate::profile::IMPRINT_NS);
@@ -9747,6 +9775,104 @@ fn clip_partial_seam(
     if out.is_empty() { None } else { Some(out) }
 }
 
+/// Populate `SeamCurve::children` for closed conic seams between periodic
+/// face pairs (dossier 65 S1). Computes N(C) -- the canonical union of
+/// BOTH operands' periodic seam-slit crossing parameters -- and subdivides
+/// the seam into ordered `SubArc` records. No imprint, no mutation of any
+/// body: this is data structure only. Called once after `seam_curves`
+/// returns, before either `imprint_operand` runs.
+///
+/// Gate: only fires for CLOSED seams where at least one face is a Cylinder
+/// or Cone (periodic in u). Open seams, NURBS seams, and planar-only pairs
+/// are left with `children = None` (unchanged behavior, byte-identical).
+///
+/// Node snapping (dossier 65 Q2, 1D sort-and-sweep): after collecting raw
+/// parameter fractions from both operands, sort them and merge any two
+/// within MIN_SEP = 1e-6 of each other (in the [0,1] normalized parameter
+/// space). Only the snapped set survives; a set of < 2 distinct nodes
+/// leaves `children = None` (nothing to subdivide).
+pub(crate) fn build_seam_children(seams: &mut Vec<SeamCurve>, a: &Body, b: &Body, tol: f64) {
+    let etol = tol.max(1e-7);
+    const MIN_SEP: f64 = 1e-6;
+    for s in seams.iter_mut() {
+        // Only closed seams get a canonical subdivision.
+        if !s.closed {
+            continue;
+        }
+        // Gate: at least one incident face must be periodic (Cylinder or Cone).
+        let a_periodic = matches!(
+            a.face_surface3(s.face_a),
+            Some(Surface3::Cylinder(_)) | Some(Surface3::Cone(_))
+        );
+        let b_periodic = matches!(
+            b.face_surface3(s.face_b),
+            Some(Surface3::Cylinder(_)) | Some(Surface3::Cone(_))
+        );
+        if !a_periodic && !b_periodic {
+            continue;
+        }
+        // Collect slit-crossing fractions from BOTH periodic incident faces.
+        // `find_curve_seam_line_crossing` returns the parameter t in [0,1] at
+        // which the curve crosses the face's seam-slit ruling. Each call is
+        // independent; the union is the canonical N(C).
+        let mut raw_ts: Vec<f64> = Vec::new();
+        if a_periodic {
+            if let Ok((_ek, _p, t)) =
+                a.find_curve_seam_line_crossing(s.face_a, &s.curve, etol)
+            {
+                raw_ts.push(t.rem_euclid(1.0));
+            }
+        }
+        if b_periodic {
+            if let Ok((_ek, _p, t)) =
+                b.find_curve_seam_line_crossing(s.face_b, &s.curve, etol)
+            {
+                raw_ts.push(t.rem_euclid(1.0));
+            }
+        }
+        if raw_ts.is_empty() {
+            continue;
+        }
+        // 1D sort-and-snap (dossier 65 Q2): sort by parameter, then do a
+        // single sweep merging any pair within MIN_SEP. The curve is
+        // closed/periodic, so we keep one canonical representative per
+        // cluster; no cascade is possible in 1D.
+        raw_ts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal));
+        raw_ts.dedup_by(|b, a| {
+            // Merge b into a when they are within MIN_SEP (b > a since sorted).
+            let close = *b - *a <= MIN_SEP || (1.0 - (*b - *a)) <= MIN_SEP;
+            close
+        });
+        // Also handle the wrap-around case: last and first may be within
+        // MIN_SEP across the 0/1 boundary.
+        if raw_ts.len() >= 2 {
+            let first = raw_ts[0];
+            let last = *raw_ts.last().unwrap();
+            if (1.0 - last + first) <= MIN_SEP {
+                raw_ts.pop();
+            }
+        }
+        // Need at least 2 distinct nodes to produce a non-trivial subdivision.
+        if raw_ts.len() < 2 {
+            continue;
+        }
+        // Build SubArc list: for n snapped nodes on a closed curve the
+        // canonical subdivision has n sub-arcs (node[i] -> node[(i+1) % n]).
+        // For the 2-node case (the standard crossing imprint) this gives two
+        // half-arcs: [t0, t1] and [t1, t0+1.0] wrapping around.
+        let n = raw_ts.len();
+        let mut arcs: Vec<SubArc> = Vec::with_capacity(n);
+        for i in 0..n {
+            let t_lo = raw_ts[i];
+            let t_hi = if i + 1 < n { raw_ts[i + 1] } else { raw_ts[0] + 1.0 };
+            let lo = curve_point(&s.curve, t_lo);
+            let hi = curve_point(&s.curve, t_hi.rem_euclid(1.0));
+            arcs.push(SubArc { lo, hi, t_lo, t_hi });
+        }
+        s.children = Some(arcs);
+    }
+}
+
 /// Compute the surface-surface intersection ([`SeamCurve`]s) between the
 /// faces of `a` and `b`, without imprinting or assembling anything.
 ///
@@ -10031,6 +10157,7 @@ pub fn seam_curves(a: &Body, b: &Body, tol: f64) -> (Vec<SeamCurve>, Vec<BoolFau
                                             tol: c.tol_achieved,
                                             on_boundary_a: false,
                                             on_boundary_b: false,
+                                            children: None,
                                         });
                                     }
                                 }
@@ -10132,6 +10259,7 @@ pub fn seam_curves(a: &Body, b: &Body, tol: f64) -> (Vec<SeamCurve>, Vec<BoolFau
                                                 tol: c.tol_achieved,
                                                 on_boundary_a: false,
                                                 on_boundary_b: false,
+                                                children: None,
                                             });
                                         }
                                     }
@@ -10195,6 +10323,7 @@ pub fn seam_curves(a: &Body, b: &Body, tol: f64) -> (Vec<SeamCurve>, Vec<BoolFau
                                             tol: c.tol_achieved,
                                             on_boundary_a: on_a,
                                             on_boundary_b: on_b,
+                                            children: None,
                                         });
                                     }
                                     continue;
@@ -10211,6 +10340,7 @@ pub fn seam_curves(a: &Body, b: &Body, tol: f64) -> (Vec<SeamCurve>, Vec<BoolFau
                             tol: c.tol_achieved,
                             on_boundary_a: on_a,
                             on_boundary_b: on_b,
+                            children: None,
                         });
                     }
                 }
