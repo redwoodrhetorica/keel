@@ -231,3 +231,35 @@ This is estimated at 2 to 4 days of implementation and 2 to 3 soak validation cy
 The targeted decline classes are: extrudeU:radial-1 (-867), loft-union:radial-1 (-373),
 fill-union:radial-1 (-550), sweep-union:radial-1 (-132), booleanD:radial-1 (-287),
 booleanU:radial-1 (-319) -- together 2528 declines per 600-project soak.
+
+## Part 3 (manager): the staged refactor work-order (after two bounced slices)
+
+Two independent slice attempts (ring 2-node pre-split; canonical_nodes
+periodic-pair prepass) were T1-neutral or regressive and were reverted. Both
+failed the same way: they layered node hints ONTO the existing per-operand
+imprint dispatch, whose closed-curve arms (ring, crossing pair, wrap bands,
+milling slot) each own their own subdivision. The refactor must instead make
+the SUB-EDGE LIST the interface. Staged plan, each stage T1-gated:
+
+1. **S1 -- the canonical list as a data structure, consumed by NOBODY.**
+   SeamCurve gains `children: Option<Vec<SubArc>>` (ordered, snapped union
+   nodes, stable ids per dossier 65 Q2). A builder computes it for closed
+   conic seams from BOTH operands (slit crossings via find_curve_seam_line_
+   crossing run per operand pre-imprint; boundary crossings via the
+   face_trim_tester bisection). Gate: byte-identical behavior (no consumer).
+2. **S2 -- STITCH consumes it.** merge_and_glue_imported's subdivision_align
+   generalizes: when both sides' seam edges map to the same SeamCurve with
+   children, split BOTH sides at the child node positions (today it aligns
+   only single-vertex self-loops). No imprint change. Gate: radial-1 down on
+   the extrudeU class or neutral; revert if UnassemblableSeam rises.
+3. **S3 -- imprint arms consume it opportunistically.** Each closed-curve arm
+   keeps its topology but takes its split PARAMETERS from children when
+   present (wrap bands split the wrap edge at child nodes; ring imprints
+   pre-split like subdivide_seam_ring). One arm per slice, T1 each.
+4. **S4 -- retire the post-hoc welds** (closed_loops_coincident relocation,
+   subdivision_align special cases) once S2/S3 make them dead paths --
+   measured by instrumenting their hit counts first.
+
+Estimated at 4-8 agent-days with the discipline above. S2 is the highest
+expected value: it attacks pairing at the layer where both operands are
+finally visible together, which is where every bounced slice was blind.
