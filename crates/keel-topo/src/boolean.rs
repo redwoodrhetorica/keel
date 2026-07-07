@@ -9372,19 +9372,32 @@ fn imprint_operand(
                 let res = if wrap_nurbs {
                     working.imprint_cylinder_wrap_bands(target, curve, tol)
                 } else if working.closed_curve_crosses_boundary(target, curve, tol) {
-                    // The canonical-consumption dispatch (S3 slice 1) is
-                    // PARKED: one-sided consumption measured flat with
-                    // UnassemblableSeam +9 (dossier 85 part 5) -- the crossing
-                    // and ring arms must consume COHERENTLY in one slice or
-                    // not at all. imprint_closed_curve_crossing_canonical and
-                    // the ring twin stay dormant for that combined slice.
+                    // Combined canonical dispatch (dossier 85 S3 combined
+                    // slice) is RE-PARKED (Part 6 verdict): vertex positions
+                    // are now IDENTICAL between crossing and ring arms (the
+                    // combined slice was correctly implemented and vertex
+                    // identity confirmed at 9 decimal places), but the ring
+                    // arm still causes faulted:Topo cascades in some seeds
+                    // (agentC smoke: seeds 770 12->1, 740 11->3, net -9
+                    // realized ops vs S3c). The slit-proximity selection for
+                    // the ring arm is correct; the Topo fault is upstream in
+                    // the ring arm's mev/mef/kemr sequence when the canonical
+                    // seam vertex conflicts with an existing vertex on the
+                    // face's outer loop. The correct next step is dossier 73
+                    // (seam-junction) or a pre-merge vertex check in
+                    // ring_canonical before the mev. Leave machinery in tree.
                     if false && canonical_children.is_some() {
                         unreachable!()
                     } else {
                         working.imprint_closed_curve_crossing(target, curve, tol)
                     }
                 } else {
-                    working.imprint_closed_curve(target, curve, tol)
+                    // Ring arm parked (see crossing arm comment above).
+                    if false && canonical_children.is_some() {
+                        unreachable!()
+                    } else {
+                        working.imprint_closed_curve(target, curve, tol)
+                    }
                 };
                 match res {
                     Ok(rep) => seam_edges.push(rep.edge),

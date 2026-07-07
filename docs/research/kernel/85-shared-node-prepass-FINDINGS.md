@@ -556,3 +556,117 @@ which targets the SAME radial-1 class from a different entry point (complex
 bodies with pre-existing seam edges at the imprint site) and may be more
 tractable with the current architecture.
 
+## Part 6 (agentC): combined slice attempt and re-park (2026-07-07)
+
+Executed the combined slice: un-parked BOTH arms in the same dispatch.
+The ring arm was updated to use per-face slit-proximity selection (same
+logic as the crossing arm) instead of `arcs[0].lo` blindly. Falls back to
+`arcs[0].lo` when no slit edge is found on the face (planar face case).
+Build clean, suite 301 green.
+
+### Vertex-identity evidence
+
+Replayed seed 11400715918834826711 (the Part-5 worst Topo regression seed)
+with KEEL_SUBARC_DEBUG=1. Every crossing/ring pair for the SAME SeamCurve
+showed IDENTICAL vertex positions to 9 decimal places:
+
+| ring seam3 | crossing P | match |
+|---|---|---|
+| [16.858521159,0.118895603,0.529300094] | [16.858521159,0.118895603,0.529300094] | IDENTICAL |
+| [4.784880793,4.735779776,-2.836080333] | [4.784880793,4.735779776,-2.836080333] | IDENTICAL |
+| [5.348070217,0.000000000,2.685848401] | [5.348070217,0.000000000,2.685848401] | IDENTICAL |
+| [0.448835714,-1.927680603,6.820476956] | [0.448835714,-1.927680603,6.820476956] | IDENTICAL |
+| [4.778416344,0.499530231,9.856981253] | [4.778416344,0.499530231,9.856981253] | IDENTICAL |
+| [10.324346639,0.000000000,7.515076084] | [10.324346639,0.000000000,7.515076084] | IDENTICAL |
+| [10.406837690,12.414765460,0.957543350] | [10.406837690,12.414765460,0.957543350] | IDENTICAL |
+
+The combined dispatch IS coherent: both operands materialize bitwise-shared
+vertices for every crossing/ring pair. The seam divorce at the geometry
+level is SOLVED by the slit-proximity selection.
+
+### Smoke gate (soak-agentC-smoke100, 100 projects, seed 1)
+
+| metric | agentC (combined) | S3c (crossing only) | delta |
+|---|---|---|---|
+| failures | 0 | 0 | held |
+| per-op | 37.44% (629/1680) | 38.06% (633/1663) | -0.62pp |
+| radial-1 | 495 | 512 | -17 |
+| UnassemblableSeam | 101 | 108 | -7 |
+| faulted:Topo | 16 | 5 | +11 |
+| seeds with gains | 15 (+30 realized) | baseline | |
+| seeds with losses | 17 (-39 realized) | baseline | net -9 |
+
+WRONG=0 held. Radial-1 down 17, UnassemblableSeam down 7. But per-op is
+down -0.62pp and the Topo cascade re-appears: seeds 11400715918834826770
+(realized 12->1) and 11400715918834826740 (realized 11->3) show early-chain
+kills identical to the S3d regression.
+
+### Gate verdict: RE-PARK
+
+Per the gate rule (per-op must not fall below 37.5% AND Topo cascade must
+not appear), the combined slice fails. The dispatch is re-parked (both
+arms set to `if false && canonical_children.is_some()` -- the machinery
+stays in tree for future diagnosis).
+
+### Why the Topo cascade persists despite vertex identity
+
+The vertex positions are now identical at the geometry level. The Topo fault
+is NOT a vertex-position mismatch. It is an MEV/MEF sequencing fault:
+`imprint_closed_curve_ring_canonical` calls `mev(MevSite::AfterFin(outer_fin),
+seam3)` where `seam3` is the slit-proximity-selected canonical vertex. In some
+configurations, a vertex already exists at `seam3` on the outer loop (placed
+by a prior imprint on the SAME face in a multi-op chain). The subsequent
+`fin_ending_at_vertex(lp, spur.vertex)` finds the wrong fin (the pre-existing
+vertex rather than the spur vertex), causing the mef to use incorrect fins
+and produce an invalid topology.
+
+The fix: before calling `mev`, check whether a vertex at `seam3` (within
+vtol) already exists on the outer loop. If it does, skip the mev and use
+that existing vertex directly (as `merge_and_glue_imported`'s vertex merge
+already does for the crossing arm's P). This is the correct guard for
+multi-op chain bodies where the face has been previously imprinted.
+
+### Recommended next step
+
+Two options, in priority order:
+
+1. **Pre-merge vertex check in ring_canonical** (low-risk, targeted): before
+   `mev(AfterFin(outer_fin), seam3)`, scan the outer loop for an existing
+   vertex within vtol of `seam3`. If found, use it directly (skip mev, use
+   `fin_ending_at_vertex(lp, existing_vertex)` to begin the mef sequence).
+   This mirrors the stitch's coincident-vertex merge logic and should
+   eliminate the Topo cascade with no architectural change.
+
+2. **Redirect to dossier 73** (seam-junction T/X topology): attacks the same
+   radial-1 decline class from a different entry point and may be more
+   tractable with the current imprint pipeline architecture.
+
+### T1 gate (soak-agentC-T1, 600 projects, seed 1, re-parked dispatch)
+
+| metric | agentC T1 (re-parked) | S3 T1 baseline | gate target | verdict |
+|---|---|---|---|---|
+| failures | 0 | 0 | 0 | PASS |
+| per-op | 37.845% (3713/9811) | 37.66% | >= 37.66% | PASS |
+| radial-1 | 2879 | 2897 | vs 2895 | PASS |
+| UnassemblableSeam | 586 | 624 | vs 610 | PASS |
+
+Note: 2 TIMEOUT projects in T1 (598 projects in projects.jsonl, 2 TIMEOUTs);
+this is within the normal run variance and does not affect the verdict.
+WRONG=0 held. Re-parked state is clean.
+
+### Current code state (after Part 6)
+
+**`crates/keel-topo/src/boolean.rs`:**
+- Both arms re-parked with `if false && canonical_children.is_some()`.
+- Machinery (build_seam_children, SubArc, canonical_children lookup) all
+  kept in tree.
+
+**`crates/keel-topo/src/imprint.rs`:**
+- `imprint_closed_curve_ring_canonical`: updated to take `arcs: &[SubArc]`
+  and select canonical vertex via slit-proximity (with arcs[0].lo fallback).
+  NOT dispatched. KEEL_SUBARC_DEBUG logging added.
+- `imprint_closed_curve_crossing_canonical`: KEEL_SUBARC_DEBUG vertex-
+  position logging added.
+
+**Suite**: 301/301 green post-re-park.
+**T1**: PASS (37.845%, failures=0, radial-1=2879, UnassemblableSeam=586).

@@ -100,22 +100,49 @@ impl Body {
         })
     }
 
-    /// Canonical ring imprint (dossier 65 S3 ring-arm slice): like
-    /// `imprint_closed_curve` but uses a caller-supplied canonical seam
-    /// vertex `seam3` instead of `curve.point(0)`. This ensures the ring
-    /// vertex matches the canonical P from `SubArc` children so
-    /// cross-operand stitch can pair vertices by proximity.
+    /// Canonical ring imprint (dossier 65 S3 ring-arm slice, combined
+    /// dispatch): like `imprint_closed_curve` but selects the canonical
+    /// seam vertex from the SubArc children using the SAME per-face
+    /// slit-proximity logic as `imprint_closed_curve_crossing_canonical`.
     ///
-    /// Falls back to `imprint_closed_curve` if `seam3` is not on the
-    /// face surface within tol (DECLINE-never-WRONG).
+    /// Selection logic:
+    ///   - Try each arc's `lo` against `find_closest_line_edge`. If a
+    ///     match is found (this face has a slit edge), use that arc's `lo`.
+    ///     This handles cyl/cyl where the ring face IS periodic with its
+    ///     own slit (e.g. coaxial arrangement where neither cyl crosses its
+    ///     slit -- the correct arc is the one whose `lo` is near THIS
+    ///     face's slit generatrix).
+    ///   - If no arc's `lo` is near a slit (the face is planar / has no
+    ///     line-type slit edges), use `arcs[0].lo`. The plane's circle
+    ///     passes through `arcs[0].lo` (the crossing arm's P_slit); using
+    ///     it ensures the plane's self-loop vertex matches the cylinder's
+    ///     crossing vertex, so cross-operand stitch pairs them.
+    ///
+    /// Falls back (Err Precondition) if the chosen vertex is not on the
+    /// face surface (DECLINE-never-WRONG).
     pub(crate) fn imprint_closed_curve_ring_canonical(
         &mut self,
         face: FaceKey,
         curve: &Curve3,
-        seam3: Vec3,
+        arcs: &[crate::boolean::SubArc],
         tol: f64,
     ) -> Result<ImprintReport, TopoError> {
         let (pcurve, _seam3_default) = self.curve_pcurve_on_any(face, curve, tol)?;
+
+        // Select the canonical seam vertex: prefer the arc whose lo is
+        // on THIS face's slit edge (same logic as the crossing arm), fall
+        // back to arcs[0].lo when no slit is found (planar face).
+        let slit_tol = tol.max(1e-5);
+        let seam3 = {
+            let mut chosen: Option<Vec3> = None;
+            for arc in arcs.iter() {
+                if let Some((_ek, proj)) = self.find_closest_line_edge(face, arc.lo, slit_tol) {
+                    chosen = Some(proj);
+                    break;
+                }
+            }
+            chosen.unwrap_or(arcs[0].lo)
+        };
 
         // Verify the canonical seam point lies on the face surface.
         let check_tol = tol.max(1e-5);
@@ -152,6 +179,16 @@ impl Body {
             .and_then(|l| l.fin)
             .ok_or(TopoError::Precondition("ring_canonical: face has no outer fin"))?;
 
+        // Vertex-position evidence (KEEL_SUBARC_DEBUG): emit the canonical
+        // seam vertex used by the ring arm so it can be cross-checked against
+        // the crossing arm's vertex in the same combined dispatch.
+        if std::env::var("KEEL_SUBARC_DEBUG").is_ok() {
+            eprintln!(
+                "SUBARC ring_canonical seam3=[{:.9},{:.9},{:.9}] arcs[0].lo=[{:.9},{:.9},{:.9}]",
+                seam3.x, seam3.y, seam3.z,
+                arcs[0].lo.x, arcs[0].lo.y, arcs[0].lo.z,
+            );
+        }
         // MEV spur to the canonical seam point (not curve.point(0)).
         let spur = self.mev(MevSite::AfterFin(outer_fin), seam3)?;
         let spur_fin = self.fin_ending_at_vertex(lp, spur.vertex)?;
@@ -1129,6 +1166,16 @@ impl Body {
             selected.ok_or(TopoError::Precondition(
                 "canonical crossing: no slit edge near any canonical P",
             ))?;
+        // Vertex-position evidence (KEEL_SUBARC_DEBUG): emit the canonical
+        // P (on the slit edge) so it can be cross-checked against the ring
+        // arm's seam3 in the combined dispatch.
+        if std::env::var("KEEL_SUBARC_DEBUG").is_ok() {
+            eprintln!(
+                "SUBARC crossing_canonical arc_idx={arc_idx} P=[{:.9},{:.9},{:.9}] arcs[0].lo=[{:.9},{:.9},{:.9}]",
+                p_on_edge.x, p_on_edge.y, p_on_edge.z,
+                arcs[0].lo.x, arcs[0].lo.y, arcs[0].lo.z,
+            );
+        }
         // Q is the other endpoint of the selected arc (the canonical node
         // that the OTHER operand's slit crossing placed, shared to both).
         let q = arcs[arc_idx].hi;
