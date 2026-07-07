@@ -440,12 +440,41 @@ fn edge_endpoints(b: &Body, e: keel_topo::entity::EdgeKey) -> Option<(Vec3, Vec3
     Some((pa, pb))
 }
 
-/// Straight-line length of an edge (0 for a closed/seam edge whose endpoints
-/// coincide). Used to size the round/chamfer relative to the local feature.
+/// Effective length of an edge, used to size the blend radius as a small
+/// fraction of the local feature.
+///
+/// For open edges (distinct endpoints) the chord distance is a sufficient
+/// proxy for the edge scale.  For CLOSED circular arcs (bounds.0 == bounds.1,
+/// which occurs on cylinder/cone rim circles after boolean operations), the
+/// chord is zero even though the edge is a full circle and is a valid fillet
+/// target.  In that case use arc_length = radius * |sweep| (defaulting to the
+/// full circumference 2*pi when no arc_sweep annotation is present, which is
+/// correct for the rim circles produced by the primitive builders).
 fn edge_len(b: &Body, e: keel_topo::entity::EdgeKey) -> f64 {
-    edge_endpoints(b, e)
-        .map(|(a, c)| (c - a).norm())
-        .unwrap_or(0.0)
+    use keel_geom::curve::Curve3;
+    let edge = match b.edge(e) {
+        Some(ed) => ed,
+        None => return 0.0,
+    };
+    // Non-closed edge: chord distance is the standard proxy.
+    if !edge.is_closed() {
+        return edge_endpoints(b, e)
+            .map(|(a, c)| (c - a).norm())
+            .unwrap_or(0.0);
+    }
+    // Closed edge: chord is always 0.  For a circle arc, use arc length.
+    if let Some((ck, _sense)) = edge.curve {
+        if let Some(geom) = b.curve(ck) {
+            if let Curve3::Circle(circ) = geom {
+                let sweep = edge
+                    .arc_sweep
+                    .unwrap_or(core::f64::consts::TAU)
+                    .abs();
+                return circ.radius * sweep;
+            }
+        }
+    }
+    0.0
 }
 
 /// Enumerate all live face keys via the public entity_ids / lookup API.
@@ -619,10 +648,12 @@ fn face_is_planar(b: &Body, f: keel_topo::entity::FaceKey) -> bool {
 /// Ordered list of blendable-edge CANDIDATES (best first), so a caller can
 /// try several before declining: the kernel's fillet/chamfer Preconditions on
 /// many edges of a complex body (support geometry, convexity, radius
-/// overflow), and trying only one edge wasted most attempts. A straight edge
-/// bounded by exactly two faces is required; (plane,plane) edges rank highest
-/// (the cylinder rung the kernel handles best), then (plane,cyl), then the
-/// rest. Within a rank, RNG shuffles so runs stay varied yet deterministic.
+/// overflow), and trying only one edge wasted most attempts.  An edge
+/// bounded by exactly two faces is required (faces_around_edge == 2); the
+/// effective length must exceed 1e-6 (chord for open edges; arc_length for
+/// closed circular arcs -- rim circles on cylinders/cones have chord=0 but
+/// positive arc_length).  (plane,plane) edges rank highest; then (plane,cyl);
+/// then all-curved.  Within a rank, RNG shuffles deterministically per seed.
 fn blend_edge_candidates(b: &Body, rng: &mut Lcg) -> Vec<(keel_topo::entity::EdgeKey, f64)> {
     let mut scored: Vec<(u8, f64, keel_topo::entity::EdgeKey, f64)> = Vec::new();
     for e in edge_keys(b) {
