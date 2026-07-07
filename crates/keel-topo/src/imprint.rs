@@ -1000,10 +1000,28 @@ impl Body {
                 if let Some(ek) = self.fins.get(cur).map(|f| f.edge)
                     && let Some(e) = self.edges.get(ek)
                 {
-                    let is_line = matches!(
-                        e.curve.and_then(|(ck, _)| self.curves.get(ck)),
-                        Some(Curve3::Line(_)) | None
-                    );
+                    // An edge is a valid slit crossing target if splitting it
+                    // produces a new vertex with 2+ fins in the SAME loop (so
+                    // the downstream 2-fin search succeeds). This holds when:
+                    // (a) radial==1 (free/open boundary), or
+                    // (b) radial>=2 and ALL fins share one owner loop (the
+                    //     cylinder self-seam where forward+backward fins both
+                    //     belong to the lateral loop).
+                    // Arcs created by a prior crossing have radial==2 with
+                    // fins in TWO DIFFERENT loops (the two band faces) -- skip.
+                    let is_slit = match e.radial.as_slice() {
+                        [] => false,
+                        [_] => true,
+                        [f0, ..] => {
+                            let lp0 = self.fins.get(*f0).map(|f| f.owner);
+                            e.radial.iter().all(|&fk| self.fins.get(fk).map(|f| f.owner) == lp0)
+                        }
+                    };
+                    let is_line = is_slit
+                        && matches!(
+                            e.curve.and_then(|(ck, _)| self.curves.get(ck)),
+                            Some(Curve3::Line(_)) | None
+                        );
                     let va = self.vertices.get(e.bounds.0).map(|v| v.point);
                     let vb = self.vertices.get(e.bounds.1).map(|v| v.point);
                     if is_line && let (Some(a), Some(b)) = (va, vb) {
@@ -1779,7 +1797,19 @@ impl Body {
                         self.vertices.get(e.bounds.0).map(|v| v.point),
                         self.vertices.get(e.bounds.1).map(|v| v.point),
                     );
-                    if matches!(ecurve, Some(Curve3::Line(_)) | None)
+                    // Only count slit edges (safe to split: all fins share one
+                    // loop). Arc edges from prior crossings span two loops --
+                    // skip to avoid false crossing counts.
+                    let is_slit = match e.radial.as_slice() {
+                        [] => false,
+                        [_] => true,
+                        [f0, ..] => {
+                            let lp0 = self.fins.get(*f0).map(|f| f.owner);
+                            e.radial.iter().all(|&fk| self.fins.get(fk).map(|f| f.owner) == lp0)
+                        }
+                    };
+                    if is_slit
+                        && matches!(ecurve, Some(Curve3::Line(_)) | None)
                         && let (Some(a), Some(b)) = (a, b)
                     {
                         let denom = (b - a).dot(n);
@@ -1790,7 +1820,7 @@ impl Body {
                             }
                         }
                     }
-                    if let Some(Curve3::Circle(ci)) = ecurve {
+                    if is_slit && let Some(Curve3::Circle(ci)) = ecurve {
                         let ca = ci.x_axis.dot(n) * ci.radius;
                         let cb = ci.y_axis.dot(n) * ci.radius;
                         let cc = (pt - ci.center).dot(n);
@@ -2717,7 +2747,24 @@ impl Body {
                         self.vertices.get(e.bounds.0).map(|v| v.point),
                         self.vertices.get(e.bounds.1).map(|v| v.point),
                     );
-                    if matches!(ecurve, Some(Curve3::Line(_)) | None)
+                    // Only split slit edges where splitting yields a vertex
+                    // with all fins in ONE loop (so the downstream 2-fin
+                    // search succeeds). Valid slits are: (a) radial-1 (free
+                    // boundary), or (b) radial-2+ where every fin shares one
+                    // owner loop (the cylinder self-seam). Arc edges from
+                    // prior crossings are radial-2 across TWO different loops
+                    // -- splitting them yields 1 fin per loop, and the
+                    // 2-fin search fails.
+                    let is_slit = match e.radial.as_slice() {
+                        [] => false,
+                        [_] => true,
+                        [f0, ..] => {
+                            let lp0 = self.fins.get(*f0).map(|f| f.owner);
+                            e.radial.iter().all(|&fk| self.fins.get(fk).map(|f| f.owner) == lp0)
+                        }
+                    };
+                    if is_slit
+                        && matches!(ecurve, Some(Curve3::Line(_)) | None)
                         && let (Some(a), Some(b)) = (a, b)
                     {
                         let denom = (b - a).dot(n);
@@ -2729,12 +2776,8 @@ impl Body {
                             }
                         }
                     }
-                    // CIRCLE seam edge (a sphere's meridian): the cutting
-                    // plane meets the carrier circle where
-                    // A cos(t) + B sin(t) = C; the solution strictly
-                    // interior to THIS arc (its angular span unwrapped
-                    // from fin samples) is the crossing.
-                    if let Some(Curve3::Circle(ci)) = ecurve {
+                    // CIRCLE seam edge (a sphere's meridian): same slit guard.
+                    if is_slit && let Some(Curve3::Circle(ci)) = ecurve {
                         let ca = ci.x_axis.dot(n) * ci.radius;
                         let cb = ci.y_axis.dot(n) * ci.radius;
                         let cc = (pt - ci.center).dot(n);
