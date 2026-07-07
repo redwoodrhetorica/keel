@@ -189,18 +189,71 @@ impl Body {
                 arcs[0].lo.x, arcs[0].lo.y, arcs[0].lo.z,
             );
         }
-        // MEV spur to the canonical seam point (not curve.point(0)).
-        let spur = self.mev(MevSite::AfterFin(outer_fin), seam3)?;
-        let spur_fin = self.fin_ending_at_vertex(lp, spur.vertex)?;
 
-        // Closed self-loop edge at the canonical seam vertex.
-        let mef = self.mef(spur_fin, spur_fin, None)?;
-        let circle_edge = mef.edge;
-        let disc_face = mef.face;
+        // Pre-merge vertex check (dossier 85 Part 6 fix): before calling mev,
+        // scan the outer loop for an existing vertex within vtol of seam3. In
+        // multi-op chain bodies a prior imprint on the SAME face may have
+        // already placed a vertex at seam3 (e.g. from a preceding boolean).
+        // Calling mev in that situation creates a spur whose endpoint shares
+        // the same 3D position as an existing loop vertex; the subsequent
+        // fin_ending_at_vertex then finds the wrong fin (the pre-existing vertex
+        // instead of the spur vertex) and the mef/kemr sequence produces an
+        // invalid topology (Topo cascade). Fix: reuse the existing vertex
+        // directly, skipping mev/kemr entirely.
+        let vtol = tol.max(1e-7);
+        let existing_v: Option<crate::entity::VertexKey> = {
+            let entry = self
+                .loops
+                .get(lp)
+                .and_then(|l| l.fin)
+                .ok_or(TopoError::Precondition("ring_canonical: loop has no fin"))?;
+            let mut cur = entry;
+            let mut found = None;
+            loop {
+                if let Some(v) = self.fin_end_vertex(cur)
+                    && self
+                        .vertices
+                        .get(v)
+                        .map(|vx| (vx.point - seam3).norm() <= vtol)
+                        .unwrap_or(false)
+                {
+                    found = Some(v);
+                    break;
+                }
+                cur = self
+                    .fins
+                    .get(cur)
+                    .map(|f| f.next)
+                    .ok_or(TopoError::StaleKey)?;
+                if cur == entry {
+                    break;
+                }
+            }
+            found
+        };
 
-        // Kill the spur bridge.
-        let spur_fin2 = self.fin_ending_at_vertex(lp, spur.vertex)?;
-        self.kemr(spur_fin2)?;
+        // Build the self-loop at the seam vertex and the associated disc face.
+        // When an existing vertex is reused: skip mev; locate the fin ending
+        // at the existing vertex and use it as the mef anchor (no spur to kill).
+        // Fallback: if fin lookup is ambiguous (Precondition), decline so the
+        // caller falls back to the standard ring arm (DECLINE-never-WRONG).
+        let (circle_edge, disc_face) = if let Some(ev) = existing_v {
+            if std::env::var("KEEL_SUBARC_DEBUG").is_ok() {
+                eprintln!("SUBARC ring_canonical: reusing existing vertex at seam3");
+            }
+            let anchor_fin = self.fin_ending_at_vertex(lp, ev)?;
+            let mef = self.mef(anchor_fin, anchor_fin, None)?;
+            (mef.edge, mef.face)
+        } else {
+            // Standard path: MEV spur to the canonical seam point, then
+            // self-loop mef, then kill the spur.
+            let spur = self.mev(MevSite::AfterFin(outer_fin), seam3)?;
+            let spur_fin = self.fin_ending_at_vertex(lp, spur.vertex)?;
+            let mef = self.mef(spur_fin, spur_fin, None)?;
+            let spur_fin2 = self.fin_ending_at_vertex(lp, spur.vertex)?;
+            self.kemr(spur_fin2)?;
+            (mef.edge, mef.face)
+        };
 
         // Attach geometry: same as imprint_closed_curve.
         let ckey = self.add_curve(curve.clone());

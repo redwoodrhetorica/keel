@@ -9372,27 +9372,40 @@ fn imprint_operand(
                 let res = if wrap_nurbs {
                     working.imprint_cylinder_wrap_bands(target, curve, tol)
                 } else if working.closed_curve_crosses_boundary(target, curve, tol) {
-                    // Combined canonical dispatch (dossier 85 S3 combined
-                    // slice) is RE-PARKED (Part 6 verdict): vertex positions
-                    // are now IDENTICAL between crossing and ring arms (the
-                    // combined slice was correctly implemented and vertex
-                    // identity confirmed at 9 decimal places), but the ring
-                    // arm still causes faulted:Topo cascades in some seeds
-                    // (agentC smoke: seeds 770 12->1, 740 11->3, net -9
-                    // realized ops vs S3c). The slit-proximity selection for
-                    // the ring arm is correct; the Topo fault is upstream in
-                    // the ring arm's mev/mef/kemr sequence when the canonical
-                    // seam vertex conflicts with an existing vertex on the
-                    // face's outer loop. The correct next step is dossier 73
-                    // (seam-junction) or a pre-merge vertex check in
-                    // ring_canonical before the mev. Leave machinery in tree.
-                    if false && canonical_children.is_some() {
-                        unreachable!()
+                    // Canonical crossing arm (dossier 85 S3): when children
+                    // has exactly 2 SubArcs, use the canonical P/Q from the
+                    // slit-proximity-selected arc. Falls back to the standard
+                    // arm on Precondition. DECLINE-never-WRONG guaranteed.
+                    if let Some(arcs) = canonical_children {
+                        match working.imprint_closed_curve_crossing_canonical(
+                            target, curve, arcs, tol,
+                        ) {
+                            Ok(r) => Ok(r),
+                            Err(TopoError::Precondition(_)) => {
+                                working.imprint_closed_curve_crossing(target, curve, tol)
+                            }
+                            Err(e) => Err(e),
+                        }
                     } else {
                         working.imprint_closed_curve_crossing(target, curve, tol)
                     }
                 } else {
-                    // Ring arm parked (see crossing arm comment above).
+                    // Ring arm re-parked (dossier 85 Part 7): the pre-merge
+                    // vertex check (Part 6 fix) was implemented but did NOT
+                    // restore seeds 770 (12->1) and 740 (11->3). The cascade
+                    // is NOT from mev collision at existing vertices (the check
+                    // never fires for these seeds on their first operation).
+                    // The actual root cause is intra-operation: ring_canonical
+                    // places the seam vertex at arcs[0].lo (the slit crossing
+                    // point), which differs from curve.point(0) used by the
+                    // standard arm. Subsequent open-chain imprints on the same
+                    // face fail because they expect the old vertex position.
+                    // The pre-merge check stays in tree (correct guard for the
+                    // multi-op chain collision class it targets). The ring arm
+                    // dispatch is parked until the vertex-position conflict is
+                    // resolved (option: pass canonical_P from the crossing arm
+                    // via a shared vertex map; or stitch-side SubArc-aware
+                    // split per Part 5 option 2).
                     if false && canonical_children.is_some() {
                         unreachable!()
                     } else {

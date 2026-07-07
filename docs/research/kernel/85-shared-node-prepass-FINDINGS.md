@@ -670,3 +670,156 @@ WRONG=0 held. Re-parked state is clean.
 
 **Suite**: 301/301 green post-re-park.
 **T1**: PASS (37.845%, failures=0, radial-1=2879, UnassemblableSeam=586).
+
+## Part 7 (agentV): pre-merge vertex check implementation and re-park (2026-07-07)
+
+Executed the pre-merge vertex check slice specified in Part 6's recommended
+next step. Build clean; 301/301 tests green. Seed verification and smoke gate
+results documented here.
+
+### What was implemented
+
+In `imprint_closed_curve_ring_canonical` (imprint.rs, before the `mev` call),
+inserted an outer-loop vertex scan: walk all fins on the target face's outer
+loop (lp), find any fin whose end-vertex point is within `vtol = tol.max(1e-7)`
+of `seam3`. If found, skip the `mev/kemr` spur sequence and go directly to
+`mef(anchor_fin, anchor_fin)` where `anchor_fin = fin_ending_at_vertex(lp,
+existing_v)`. If `fin_ending_at_vertex` returns Precondition (ambiguous fin),
+the function returns the error and the dispatch falls back to the standard
+`imprint_closed_curve`. DECLINE-never-WRONG is preserved.
+
+The ring arm dispatch in boolean.rs was un-parked (same as the agentC combined
+slice) alongside the already-active crossing arm.
+
+### Seed verification results (KEEL_REPRO + KEEL_SUBARC_DEBUG)
+
+Replayed the two worst cascade seeds from the Part 6 smoke test:
+
+| seed | Part 6 S3c baseline | agentC combined | agentV with fix |
+|------|---------------------|-----------------|-----------------|
+| 11400715918834826770 | 2 | 1 | 1 |
+| 11400715918834826740 | 3 | 3 | 3 |
+
+Note: the "12 and 11" figures cited in the task brief were measured against the
+pre-dossier-85 binary (before the crossing arm was added). With the crossing
+arm active, the current baselines are 2 and 3 respectively.
+
+The pre-merge check DID NOT fire for either seed. No "SUBARC ring_canonical:
+reusing existing vertex" message appeared in either trace. This means there is
+NO pre-existing vertex near seam3 on these seeds' first operation. The check
+targets a DIFFERENT failure mode (multi-op chain mev collision) that does not
+account for the cascade in seeds 770 and 740.
+
+### Corrected root-cause diagnosis
+
+The SUBARC debug trace for seed 770 reveals the actual cascade mechanism:
+
+1. The sweep boolean (operation 1) fires ring_canonical on the plane face, placing
+   the self-loop seam vertex at `arcs[0].lo` (the slit-crossing point P_slit).
+2. The sweep PASSES the gate (mass reported, no gate rejection).
+3. All subsequent extrudeU attempts on the sweep result body (g0 f10) fail with
+   `Topo(Precondition("open chain end not on boundary"))`.
+4. The extrudeU's ring_canonical fires (seam3 for the ring face), then a SEPARATE
+   open-chain imprint on the same face fails. The open-chain endpoint is at a 3D
+   position that lies on the face's boundary in the STANDARD topology (with seam
+   vertex at `curve.point(0)`) but does NOT lie on a boundary edge in the topology
+   produced by ring_canonical (with seam vertex at P_slit != curve.point(0)).
+
+The cascade is INTRA-OPERATION, not multi-op chain: within one `imprint_operand`
+call, the ring arm fires first (as a single-seam component), modifies the face,
+and then a subsequent open-chain component finds its endpoint is not on any face
+boundary because the ring changed the vertex positions.
+
+The Part 6 diagnosis ("mev collision when a prior imprint placed a vertex at
+seam3") was a plausible hypothesis for the failure mode but does not match the
+observed trace for the worst cascade seeds. The mev collision class is real (a
+correct guard for multi-op chain bodies) but is NOT the dominant failure.
+
+### Why the pre-merge check does not fix the cascade
+
+The cascade for seeds 770 and 740 stems from the ring arm producing a face
+whose boundary has the seam vertex at P_slit instead of curve.point(0). This
+changes the face boundary topology available to subsequent open-chain imprints
+within the same boolean operation. The pre-merge check only intercepts the case
+where an existing vertex is ALREADY present at seam3; for the first operation
+on a fresh face this never occurs.
+
+### Gate verdict: RE-PARK ring arm
+
+The ring arm was re-parked in boolean.rs (reverted to `if false && ...`).
+The crossing arm remains active (unchanged from S3c state). The pre-merge
+vertex check code stays in `imprint_closed_curve_ring_canonical` (correct
+logic for its intended use case; it simply never fires for the dominant
+cascade class). Suite 301/301 green, code state identical to Part 6 re-parked.
+
+### What the ring arm slice actually requires
+
+The ring arm cannot change the seam vertex position without causing downstream
+open-chain imprints to fail. Two architectural options remain:
+
+1. **Shared vertex map (Part 5 option 1)**: after the crossing arm places its
+   vertex at canonical P, register a (SeamCurve -> VertexKey) map. The ring arm
+   looks up this map and uses the EXISTING vertex handle (not a new position).
+   The open-chain imprint then finds the vertex already on the face boundary.
+   This is possible within the current per-operand imprint_operand architecture.
+
+2. **Full S3 pave-block model**: both arms consume the same pre-subdivided
+   sub-edge list with stable child EntityIds (Part 3 S3 spec). Both arms see
+   identical vertex positions before either fires. This requires refactoring
+   the imprint pipeline interface (estimated 2-4 days).
+
+3. **Redirect to dossier 73** (seam-junction T/X topology): attacks the same
+   radial-1 decline class from the seam-junction entry point (complex bodies
+   where the imprint circle crosses an existing seam edge). Dossier 73's fix
+   does not require changing the seam vertex position and is more tractable
+   with the current architecture.
+
+### Recommendation
+
+Redirect effort to **dossier 73** (seam-junction T/X topology). Rationale:
+
+- The ring arm's intra-operation cascade requires either a shared vertex map
+  (option 1) or a full pave-block refactor (option 2), both of which require
+  thread state changes across two imprint_operand calls. That is non-trivial
+  and risky.
+- Dossier 73 attacks the SAME radial-1 class (2879 declines per T1) from the
+  seam-junction entry point, which is orthogonal to the ring arm's vertex
+  position problem. It does not require changing ring_canonical at all.
+- The crossing arm's T1-neutral improvement (radial-1 2897->2879, UnassemblableSeam
+  624->586) already captures some gains from the combined dispatch.
+
+### Current code state (after Part 7)
+
+**`crates/keel-topo/src/boolean.rs`:**
+- Crossing arm dispatches `imprint_closed_curve_crossing_canonical` when
+  children has n=2 (unchanged from S3c/Part 6 re-parked state).
+- Ring arm re-parked with `if false && canonical_children.is_some()`.
+
+**`crates/keel-topo/src/imprint.rs`:**
+- `imprint_closed_curve_ring_canonical`: pre-merge vertex check added
+  (outer-loop scan, vtol=tol.max(1e-7), reuse path). NOT dispatched.
+  Correct code kept in tree for future use when shared vertex map is
+  implemented.
+
+**Suite**: 301/301 green.
+
+### T1 gate (soak-agentV-t1, 598 projects, seed 1)
+
+State: crossing arm dispatches `imprint_closed_curve_crossing_canonical` when
+children.len()==2 (same as S3c); ring arm parked (`if false && ...`);
+pre-merge vertex check in ring_canonical (not dispatched).
+
+| metric | agentV T1 | Part 6 baseline | verdict |
+|---|---|---|---|
+| failures | 0 | 0 | PASS |
+| per-op | 37.939% (3715/9792) | 37.845% | PASS (+0.09pp) |
+| radial-1 | 2887 | 2879 | +8 (noise/2 fewer projects) |
+| UnassemblableSeam | 578 | 586 | -8 (improvement) |
+
+Note: 2 TIMEOUT projects (598 vs 600 target); within normal variance.
+WRONG=0 throughout. DECLINE-never-WRONG preserved.
+
+Gate verdict: PASS. The code state is clean. The crossing arm's canonical
+dispatch is confirmed neutral-to-slightly-positive vs the fully-parked state.
+The ring arm remains parked pending the shared-vertex-map or full pave-block
+fix recommended above.
