@@ -4,3 +4,8 @@
 {"sha": "1a8c081", "date": "2026-07-03T17:46:52-07:00", "wrong_s1": 0, "wrong_s2": 0, "blessed": true, "per_op": 31.0824, "dirs": ["soak-f1", "soak-f2"]}
 {"sha": "b6abea8", "date": "2026-07-04T06:55:05-07:00", "wrong_s1": 0, "wrong_s2": 0, "blessed": true, "per_op": 31.0876, "dirs": ["soak-h1", "soak-h2"]}
 {"sha": "0e73896", "date": "2026-07-05T02:40:04-07:00", "wrong_s1": 0, "wrong_s2": 0, "blessed": true, "per_op": 33.9061, "dirs": ["soak-j1", "soak-j2"]}
+{"sha": "baf74bf", "date": "2026-07-05T04:44:09-07:00", "wrong_s1": 0, "wrong_s2": 0, "blessed": true, "per_op": 34.8224, "dirs": ["soak-k1", "soak-k2"]}
+{"sha": "27bd762", "date": "2026-07-05T10:04:31-07:00", "wrong_s1": 1, "wrong_s2": 0, "blessed": false, "per_op": 37.831, "dirs": ["soak-m1", "soak-m2"]}
+{"sha": "300c1fa", "date": "2026-07-06T07:09:01-07:00", "wrong_s1": 0, "wrong_s2": 0, "blessed": true, "per_op": 37.8924, "dirs": ["soak-n1", "soak-n2"]}
+{"sha": "006b4e0", "date": "2026-07-06T11:18:33-07:00", "wrong_s1": 0, "wrong_s2": 0, "blessed": true, "per_op": 37.8924, "dirs": ["soak-p1", "soak-p2"]}
+{"sha": "9b8668f", "date": "2026-07-07T06:36:17-07:00", "wrong_s1": 0, "wrong_s2": 0, "blessed": true, "per_op": 37.964, "dirs": ["soak-q1", "soak-q2"]}

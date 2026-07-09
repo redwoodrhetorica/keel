@@ -8724,15 +8724,48 @@ impl Body {
                             return format!("L{li}-edge");
                         }
                     }
-                    "INTERIOR".into()
+                    // Check if the point is on a body-scoped edge (a different face's boundary).
+                    // If so, Phase-1 split that edge but the split point is not on THIS face.
+                    if self.edge_containing_point(p, etol).is_some() {
+                        "INTERIOR(on-body-edge)".into()
+                    } else {
+                        // Find the nearest boundary vertex of THIS face for proximity context.
+                        let nearest_face_vtx: Option<(f64, keel_math::vec::Vec3)> = loops
+                            .iter()
+                            .flat_map(|&lk| {
+                                let entry = self.loops.get(lk).and_then(|l| l.fin)?;
+                                let mut cur = entry;
+                                let mut verts = Vec::new();
+                                loop {
+                                    if let Some(v) = self.fin_end_vertex(cur)
+                                        && let Some(vp) = self.vertices.get(v).map(|x| x.point)
+                                    {
+                                        verts.push(vp);
+                                    }
+                                    cur = self.fins.get(cur).map(|f| f.next)?;
+                                    if cur == entry { break; }
+                                }
+                                Some(verts)
+                            })
+                            .flatten()
+                            .map(|vp| ((vp - p).norm(), vp))
+                            .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                        if let Some((d, vp)) = nearest_face_vtx {
+                            format!("INTERIOR(free,near_vtx_d={d:.4e},vp={vp:?})")
+                        } else {
+                            "INTERIOR(free)".into()
+                        }
+                    }
                 };
                 let planar = matches!(self.face_surface3(face), Some(Surface3::Plane(_)));
                 eprintln!(
-                    "OCPROBE: planar={planar} nloops={} chainlen={} end0={} endL={}",
+                    "OCPROBE: planar={planar} nloops={} chainlen={} end0={} endL={} p0={:?} pL={:?}",
                     loops.len(),
                     chain.len(),
                     where_of(chain[0]),
-                    where_of(chain[last])
+                    where_of(chain[last]),
+                    chain[0],
+                    chain[last],
                 );
             }
             return Err(TopoError::Precondition("open chain end not on boundary"));
