@@ -823,3 +823,36 @@ Gate verdict: PASS. The code state is clean. The crossing arm's canonical
 dispatch is confirmed neutral-to-slightly-positive vs the fully-parked state.
 The ring arm remains parked pending the shared-vertex-map or full pave-block
 fix recommended above.
+
+## Part 8 (manager): the consolidated refactor work-order -- all constraints, one program
+
+Four independent investigation lines (S2 stitch injection, S3 one-arm slices,
+dossier 86 junctions, dossier 87 Class-C endpoints) all measured neutral.
+The seam divorce yields only to the full canonical program. CONSTRAINTS
+PURCHASED (violate any and the attempt bounces):
+
+C1. Consumption must be coherent across ALL arms that touch one SeamCurve in
+    ONE build (S3: one-sided = flat or harmful).
+C2. The ring arm cannot MOVE its seam vertex while same-operation open-chain
+    imprints still expect the legacy position (85p7): the refactor must make
+    the DOWNSTREAM chain consumers read positions from the canonical list
+    too, i.e. the list is the single authority for every seam-derived vertex
+    of the operation, not a per-arm hint.
+C3. Emission-time phantom filtering is impossible per-pair (87: the real and
+    phantom copies are sibling duplicates; on-boundary distinguishes them
+    only at imprint time). The canonical list must therefore carry PER-FACE
+    validity (which face pair's copy is real), decided when both pairs'
+    geometry is known -- i.e. at list construction over ALL seams, the
+    dossier-47 pave-filler shape (one shared DS, faces reference pave blocks).
+C4. vertex-position identity between arms is SOLVED machinery (85p6:
+    per-face slit-proximity selection, bitwise-identical) -- reuse it.
+C5. Gates per stage: suite green, 100-proj smoke failures=0, T1 600 with
+    radial-1 materially down as the SUCCESS criterion (neutral = revert).
+    The 2528-decline target (extrudeU 867 / fill-union 550 / loft-union 373
+    / booleanU+D ~600) is the scoreboard.
+
+STAGES: R1 build the shared DS (all SeamCurves + all sub-arcs + per-face
+validity + node table) -- consumer-less, byte-neutral gate. R2 route ONE
+whole operation class (extrudeU's plane-cylinder walk) through DS-only
+consumption behind an env flag; A/B the flag on the extrudeU radial-1 class.
+R3 widen class by class. R4 delete the legacy per-arm subdivision.
