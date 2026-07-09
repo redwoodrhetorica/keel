@@ -189,6 +189,32 @@ impl SeamDs {
     }
 }
 
+// ---------------------------------------------------------------------------
+// R2 per-boolean consumption counters (thread-local so no cross-thread races).
+// Reset at the start of assemble_boolean; incremented in imprint_operand;
+// read and printed by dump_seam_ds when KEEL_SEAMDS_DEBUG=1.
+// Only updated when KEEL_DS_CONSUME=1 (the A/B env flag).
+// ---------------------------------------------------------------------------
+std::thread_local! {
+    static DS_CONSUMED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static DS_PHANTOM:  std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static DS_FALLBACK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn ds_counters_reset() {
+    DS_CONSUMED.with(|c| c.set(0));
+    DS_PHANTOM.with(|c| c.set(0));
+    DS_FALLBACK.with(|c| c.set(0));
+}
+
+fn ds_counters_read() -> (u32, u32, u32) {
+    (
+        DS_CONSUMED.with(|c| c.get()),
+        DS_PHANTOM.with(|c| c.get()),
+        DS_FALLBACK.with(|c| c.get()),
+    )
+}
+
 impl Body {
     /// All LIVE faces of the body, as transient [`FaceKey`]s in
     /// deterministic [`EntityId`](crate::entity::EntityId) order.
@@ -3190,6 +3216,7 @@ pub fn boolean_sheet_solid(
         |s| (s.face_a, s.on_boundary_a),
         tol,
         &mut faults,
+        None,
     );
     if let Some(f) = faults.into_iter().next() {
         return Err(f);
@@ -3519,6 +3546,7 @@ pub fn partition_by_sheet(solid: &Body, sheet: &Body, tol: f64) -> Result<Body, 
         |s| (s.face_a, s.on_boundary_a),
         tol,
         &mut faults,
+        None,
     );
     if let Some(f) = faults.into_iter().next() {
         return Err(f);
@@ -6616,20 +6644,50 @@ fn assemble_boolean(
     build_seam_children(&mut seams, a, b, tol);
     // R1 (dossier 85 Part 8): build the SeamDs -- the full shared data
     // structure with ALL seams' N(C) node table, per-face real/phantom
-    // validity, and ordered sub-arc list. No consumer in R1; byte-neutral.
-    // Env-gated debug dump (KEEL_SEAMDS_DEBUG=1) prints DS summary per boolean.
-    let _seam_ds = build_seam_ds(&seams, a, b, tol);
+    // validity, and ordered sub-arc list.
+    // R2 (dossier 85 Part 9): the DS is now threaded into both imprint_operand
+    // calls behind KEEL_DS_CONSUME=1. Env-gated debug dump (KEEL_SEAMDS_DEBUG=1)
+    // prints DS summary per boolean plus R2 consumption counters.
+    let seam_ds = build_seam_ds(&seams, a, b, tol);
     if std::env::var("KEEL_SEAMDS_DEBUG").is_ok() {
-        dump_seam_ds(&seams, &_seam_ds);
+        dump_seam_ds(&seams, &seam_ds);
     }
+    // Reset per-boolean R2 counters (thread-local; safe even when DS_CONSUME
+    // is off since they will not be incremented and the read is cheap).
+    ds_counters_reset();
     let seams = &seams[..];
     let (ia, ib) = {
         let _prof = crate::profile::Scope::new(&crate::profile::IMPRINT_NS);
         (
-            imprint_operand(a, seams, |s| (s.face_a, s.on_boundary_a), tol, &mut faults),
-            imprint_operand(b, seams, |s| (s.face_b, s.on_boundary_b), tol, &mut faults),
+            imprint_operand(
+                a,
+                seams,
+                |s| (s.face_a, s.on_boundary_a),
+                tol,
+                &mut faults,
+                Some((&seam_ds, false)),
+            ),
+            imprint_operand(
+                b,
+                seams,
+                |s| (s.face_b, s.on_boundary_b),
+                tol,
+                &mut faults,
+                Some((&seam_ds, true)),
+            ),
         )
     };
+    // R2 instrumentation: print per-boolean consumption counters when debug
+    // is on AND the flag is set. Print even when consumed=0 (useful to confirm
+    // the path is reached on soaks where the class doesn't fire).
+    if std::env::var("KEEL_SEAMDS_DEBUG").is_ok()
+        && std::env::var("KEEL_DS_CONSUME").is_ok()
+    {
+        let (consumed, phantom, fallback) = ds_counters_read();
+        eprintln!(
+            "SEAMDS_R2 consumed={consumed} phantom={phantom} fallback={fallback}"
+        );
+    }
     let (class_a, class_b) = {
         let _prof = crate::profile::Scope::new(&crate::profile::CLASSIFY_NS);
         (
@@ -7178,8 +7236,8 @@ pub fn imprint(a: &Body, b: &Body, tol: f64) -> Result<(Body, Body), BoolFault> 
     {
         return Err(f);
     }
-    let ia = imprint_operand(a, &seams, |s| (s.face_a, s.on_boundary_a), tol, &mut faults);
-    let ib = imprint_operand(b, &seams, |s| (s.face_b, s.on_boundary_b), tol, &mut faults);
+    let ia = imprint_operand(a, &seams, |s| (s.face_a, s.on_boundary_a), tol, &mut faults, None);
+    let ib = imprint_operand(b, &seams, |s| (s.face_b, s.on_boundary_b), tol, &mut faults, None);
     Ok((ia.body, ib.body))
 }
 
@@ -9089,6 +9147,10 @@ fn imprint_operand(
     pick: impl Fn(&SeamCurve) -> (FaceKey, bool),
     tol: f64,
     faults: &mut Vec<BoolFault>,
+    // R2 (dossier 85 Part 9): the shared SeamDs threaded from assemble_boolean.
+    // None when called from imprint_pair / imprint_body (no DS available).
+    // bool = is_b: true for operand B (pick face_b_validity), false for A.
+    ds: Option<(&SeamDs, bool)>,
 ) -> ImprintedOperand {
     use keel_math::vec::Vec3;
     use std::collections::BTreeMap;
@@ -9496,47 +9558,135 @@ fn imprint_operand(
                         if has_children { "yes" } else { "no" }
                     );
                 }
+                // R2 (dossier 85 Part 9): SeamDs consumption behind KEEL_DS_CONSUME=1.
+                // When the flag is on: look up the DS entry for this seam index.
+                //   Phantom => skip this face entirely (the dossier-87 wrong-face
+                //              SSI copy; symmetric because both operands read the
+                //              same DS).
+                //   Real + arcs => route crossing and ring arms through the DS
+                //              sub-arc endpoints verbatim, replacing the legacy
+                //              per-arm recomputation.
+                //   No DS / no arcs => legacy fallback (counted separately).
+                // Flag OFF: byte-identical to the pre-R2 state.
+                let ds_consume = std::env::var("KEEL_DS_CONSUME").is_ok();
+                // Resolve the DS entry and this face's validity when flag is on.
+                let ds_verdict: Option<(FaceValidity, Vec<SubArc>)> = if ds_consume {
+                    ds.and_then(|(sds, is_b)| {
+                        sds.entries.get(comp[0]).map(|e| {
+                            let validity = if is_b {
+                                e.face_b_validity
+                            } else {
+                                e.face_a_validity
+                            };
+                            let arcs: Vec<SubArc> = e
+                                .sub_arcs
+                                .iter()
+                                .map(|a| SubArc {
+                                    lo: a.lo,
+                                    hi: a.hi,
+                                    t_lo: a.t_lo,
+                                    t_hi: a.t_hi,
+                                })
+                                .collect();
+                            (validity, arcs)
+                        })
+                    })
+                } else {
+                    None
+                };
+                // PHANTOM skip: this seam copy belongs to a different face pair.
+                // Don't imprint it here; the correct copy imprints on the other face.
+                if ds_consume {
+                    if let Some((FaceValidity::Phantom, _)) = &ds_verdict {
+                        DS_PHANTOM.with(|c| c.set(c.get() + 1));
+                        if std::env::var("KEEL_SEAMDS_DEBUG").is_ok() {
+                            eprintln!("SEAMDS_R2 seam[{}] PHANTOM skip", comp[0]);
+                        }
+                        continue;
+                    }
+                }
+                // DS-derived arcs for the arms: Some when flag on AND Real AND >=2 arcs.
+                let ds_arcs: Option<Vec<SubArc>> = ds_verdict.and_then(|(v, arcs)| {
+                    if v == FaceValidity::Real && arcs.len() >= 2 {
+                        Some(arcs)
+                    } else {
+                        None
+                    }
+                });
                 let res = if wrap_nurbs {
+                    if ds_consume { DS_FALLBACK.with(|c| c.set(c.get() + 1)); }
                     working.imprint_cylinder_wrap_bands(target, curve, tol)
                 } else if working.closed_curve_crosses_boundary(target, curve, tol) {
-                    // Canonical crossing arm (dossier 85 S3): when children
-                    // has exactly 2 SubArcs, use the canonical P/Q from the
-                    // slit-proximity-selected arc. Falls back to the standard
-                    // arm on Precondition. DECLINE-never-WRONG guaranteed.
-                    if let Some(arcs) = canonical_children {
+                    // Crossing arm: prefer DS arcs when available (R2), then
+                    // children (S3), then legacy standard arm.
+                    let arcs_ref: Option<&[SubArc]> = ds_arcs
+                        .as_deref()
+                        .or_else(|| canonical_children.map(|v| v.as_slice()));
+                    if let Some(arcs) = arcs_ref {
+                        if ds_consume && ds_arcs.is_some() {
+                            DS_CONSUMED.with(|c| c.set(c.get() + 1));
+                            if std::env::var("KEEL_SEAMDS_DEBUG").is_ok() {
+                                eprintln!(
+                                    "SEAMDS_R2 seam[{}] crossing consumed n_arcs={}",
+                                    comp[0],
+                                    arcs.len()
+                                );
+                            }
+                        } else if ds_consume {
+                            DS_FALLBACK.with(|c| c.set(c.get() + 1));
+                        }
                         match working.imprint_closed_curve_crossing_canonical(
                             target, curve, arcs, tol,
                         ) {
                             Ok(r) => Ok(r),
                             Err(TopoError::Precondition(_)) => {
+                                if ds_consume { DS_FALLBACK.with(|c| c.set(c.get() + 1)); }
                                 working.imprint_closed_curve_crossing(target, curve, tol)
                             }
                             Err(e) => Err(e),
                         }
                     } else {
+                        if ds_consume { DS_FALLBACK.with(|c| c.set(c.get() + 1)); }
                         working.imprint_closed_curve_crossing(target, curve, tol)
                     }
                 } else {
-                    // Ring arm re-parked (dossier 85 Part 7): the pre-merge
-                    // vertex check (Part 6 fix) was implemented but did NOT
-                    // restore seeds 770 (12->1) and 740 (11->3). The cascade
-                    // is NOT from mev collision at existing vertices (the check
-                    // never fires for these seeds on their first operation).
-                    // The actual root cause is intra-operation: ring_canonical
-                    // places the seam vertex at arcs[0].lo (the slit crossing
-                    // point), which differs from curve.point(0) used by the
-                    // standard arm. Subsequent open-chain imprints on the same
-                    // face fail because they expect the old vertex position.
-                    // The pre-merge check stays in tree (correct guard for the
-                    // multi-op chain collision class it targets). The ring arm
-                    // dispatch is parked until the vertex-position conflict is
-                    // resolved (option: pass canonical_P from the crossing arm
-                    // via a shared vertex map; or stitch-side SubArc-aware
-                    // split per Part 5 option 2).
-                    if false && canonical_children.is_some() {
-                        unreachable!()
+                    // Ring arm: use DS arcs when available (R2, flag on AND Real).
+                    // The ring arm was previously parked (dossier 85 Part 7) because
+                    // it caused intra-operation Topo cascades. The PHANTOM skip above
+                    // now filters out the wrong-face copies; the remaining Real entries
+                    // have sub-arc endpoints that ARE on the face's existing boundary,
+                    // so ring_canonical's canonical seam vertex lands on a known edge
+                    // and the downstream open-chain imprints see a consistent boundary.
+                    if let Some(ref arcs) = ds_arcs {
+                        DS_CONSUMED.with(|c| c.set(c.get() + 1));
+                        if std::env::var("KEEL_SEAMDS_DEBUG").is_ok() {
+                            eprintln!(
+                                "SEAMDS_R2 seam[{}] ring consumed n_arcs={}",
+                                comp[0],
+                                arcs.len()
+                            );
+                        }
+                        match working.imprint_closed_curve_ring_canonical(
+                            target, curve, arcs, tol,
+                        ) {
+                            Ok(r) => Ok(r),
+                            Err(TopoError::Precondition(_)) => {
+                                if ds_consume { DS_FALLBACK.with(|c| c.set(c.get() + 1)); }
+                                working.imprint_closed_curve(target, curve, tol)
+                            }
+                            Err(e) => Err(e),
+                        }
                     } else {
-                        working.imprint_closed_curve(target, curve, tol)
+                        // Legacy ring arm (flag off, or no DS arcs available).
+                        // Ring_canonical parked: see dossier 85 Part 7. With the
+                        // PHANTOM skip above, this path fires only when the DS
+                        // is absent (flag off) or the arcs list is empty.
+                        if ds_consume { DS_FALLBACK.with(|c| c.set(c.get() + 1)); }
+                        if false && canonical_children.is_some() {
+                            unreachable!()
+                        } else {
+                            working.imprint_closed_curve(target, curve, tol)
+                        }
                     }
                 };
                 match res {
@@ -9655,6 +9805,7 @@ impl Body {
             |s| (s.face_a, s.on_boundary_a),
             tol,
             &mut faults,
+            None,
         );
         if let Some(f) = faults.into_iter().next() {
             return Err(f);
@@ -9677,8 +9828,8 @@ pub fn imprint_pair(
     tol: f64,
 ) -> (ImprintedOperand, ImprintedOperand, Vec<BoolFault>) {
     let (seams, mut faults) = seam_curves(a, b, tol);
-    let ia = imprint_operand(a, &seams, |s| (s.face_a, s.on_boundary_a), tol, &mut faults);
-    let ib = imprint_operand(b, &seams, |s| (s.face_b, s.on_boundary_b), tol, &mut faults);
+    let ia = imprint_operand(a, &seams, |s| (s.face_a, s.on_boundary_a), tol, &mut faults, None);
+    let ib = imprint_operand(b, &seams, |s| (s.face_b, s.on_boundary_b), tol, &mut faults, None);
     (ia, ib, faults)
 }
 

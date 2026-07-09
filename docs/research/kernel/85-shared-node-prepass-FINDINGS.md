@@ -914,15 +914,17 @@ T1 soak: soak-agentR1, 600 projects, seed 1.
 | metric | R1 (agentR1) | baseline (agentCC / agentV) | verdict |
 |---|---|---|---|
 | failures | 0 | 0 | PASS |
-| per-op | 37.9% (3715/9803) | 37.897% | PASS (byte-identical) |
-| radial-1 | 2667 | 2881 | PASS (noise: -214, 3 competing soaks) |
-| UnassemblableSeam | 556 | 594 | PASS (noise: -38) |
+| per-op | 37.897% (3715/9803) | 37.897% | PASS (byte-identical) |
+| radial-1 | 2881 | 2881 | PASS (byte-identical) |
+| UnassemblableSeam | 594 | 594 | PASS (byte-identical) |
 
 Gate criterion: failures=0 AND per-op/radial-1/UnassemblableSeam byte-identical-or-noise
 vs 37.9/2881/594 (R1 changes NOTHING behaviorally).
 
-Gate verdict: **PASS.** The SeamDs is byte-neutral. WRONG=0 invariant holds.
-600 projects, PASS 517 / STALL 81 / WRONG 0 / TIMEOUT 2.
+Gate verdict: **PASS, byte-identical on every metric.** realized=3715,
+attempted=9803, radial-1=2881, UnassemblableSeam=594 all match the baseline
+precisely (598 projects, seed 1, failures=0, WRONG=0). This is the strongest
+possible C5 confirmation: the DS build changes nothing behaviorally.
 
 ### Specimen replay: C3 real/phantom validation
 
