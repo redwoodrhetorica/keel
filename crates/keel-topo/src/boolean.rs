@@ -103,6 +103,92 @@ pub struct SeamCurve {
     pub(crate) children: Option<Vec<SubArc>>,
 }
 
+// ---------------------------------------------------------------------------
+// SeamDs: the shared data structure for the canonical N(C) node union
+// (dossier 85 Part 8, Stage R1). Computed once in assemble_boolean after
+// seam_curves and build_seam_children, BEFORE either imprint_operand runs.
+// No consumer in R1 (byte-neutral gate). R2 will route the extrudeU
+// plane-cylinder walk through DS-only consumption.
+//
+// Design invariants:
+//   C3: per-face validity (real vs phantom) computed when ALL seams are
+//       visible in one place (the dossier-87 on-boundary discrimination).
+//   C4: vertex-position identity between arms is SOLVED by the slit-
+//       proximity selection in the existing canonical arms -- reuse it.
+//   C5: DS construction must be byte-neutral (no consumer touches it in R1).
+// ---------------------------------------------------------------------------
+
+/// Per-face validity verdict for one (SeamCurve, face) incidence.
+/// REAL: the curve's contribution to this face has its endpoints on/at the
+///   face's existing boundary -- an imprint would place them on known edges.
+/// PHANTOM: the curve's endpoints float free in the face's interior, meaning
+///   this is a sibling-duplicate seam copy whose constraining boundary lives
+///   on a DIFFERENT face (the wrong-face SSI assignment class from dossier 87).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FaceValidity {
+    Real,
+    Phantom,
+}
+
+/// One sub-arc of the SeamDs canonical subdivision for one SeamCurve.
+/// Stable child id = (seam_index, arc_index) -- integer keys, no floats.
+/// Fields are dead in R1 (no consumer); R2 will read lo/hi/t_lo/t_hi.
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub(crate) struct DsSubArc {
+    /// Index into the node table.
+    pub lo_id: u32,
+    /// Index into the node table.
+    pub hi_id: u32,
+    /// 3D point at the lo node.
+    pub lo: keel_math::vec::Vec3,
+    /// 3D point at the hi node.
+    pub hi: keel_math::vec::Vec3,
+    /// Normalized [0,1] curve parameter for lo.
+    pub t_lo: f64,
+    /// Normalized [0,1] curve parameter for hi (may be > 1.0 for the
+    /// wrap-around arc on a closed curve: t_hi = t_lo_next + 1.0).
+    pub t_hi: f64,
+}
+
+/// The DS entry for one SeamCurve.
+/// Fields are dead in R1 (no consumer); R2 will read sub_arcs/face_*_validity.
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub(crate) struct DsEntry {
+    /// Integer node ids into this entry's node table, ordered by parameter.
+    /// node_ids[i] corresponds to node_pts[i] and node_ts[i].
+    pub node_ids: Vec<u32>,
+    /// 3D positions of the snapped nodes, parallel to node_ids.
+    pub node_pts: Vec<keel_math::vec::Vec3>,
+    /// Normalized [0,1] parameters of the snapped nodes, parallel to node_ids.
+    pub node_ts: Vec<f64>,
+    /// Ordered sub-arcs: arc[i] spans from node[i] to node[(i+1) % n].
+    pub sub_arcs: Vec<DsSubArc>,
+    /// Whether the face-A incidence of this seam is real or phantom.
+    /// Real = endpoints on/at the face's existing boundary edges.
+    /// Phantom = endpoints float free in the face's interior.
+    pub face_a_validity: FaceValidity,
+    /// Same for the face-B incidence.
+    pub face_b_validity: FaceValidity,
+}
+
+/// The shared data structure computed once per boolean over ALL seam curves
+/// (dossier 85 Part 8 Stage R1). Indexed parallel to the filtered seams Vec.
+/// Dead in R1 (no consumer); silence the warning.
+#[allow(dead_code)]
+pub(crate) struct SeamDs {
+    pub entries: Vec<DsEntry>,
+}
+
+impl SeamDs {
+    /// Number of seam curves in this DS.
+    #[allow(dead_code)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 impl Body {
     /// All LIVE faces of the body, as transient [`FaceKey`]s in
     /// deterministic [`EntityId`](crate::entity::EntityId) order.
@@ -6528,6 +6614,14 @@ fn assemble_boolean(
     // consumer was tried and reverted; see dossier 85 Part 4) --
     // byte-identical behavior.
     build_seam_children(&mut seams, a, b, tol);
+    // R1 (dossier 85 Part 8): build the SeamDs -- the full shared data
+    // structure with ALL seams' N(C) node table, per-face real/phantom
+    // validity, and ordered sub-arc list. No consumer in R1; byte-neutral.
+    // Env-gated debug dump (KEEL_SEAMDS_DEBUG=1) prints DS summary per boolean.
+    let _seam_ds = build_seam_ds(&seams, a, b, tol);
+    if std::env::var("KEEL_SEAMDS_DEBUG").is_ok() {
+        dump_seam_ds(&seams, &_seam_ds);
+    }
     let seams = &seams[..];
     let (ia, ib) = {
         let _prof = crate::profile::Scope::new(&crate::profile::IMPRINT_NS);
@@ -10009,6 +10103,316 @@ pub(crate) fn build_seam_children(seams: &mut Vec<SeamCurve>, a: &Body, b: &Body
             arcs.push(SubArc { lo, hi, t_lo, t_hi });
         }
         s.children = Some(arcs);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// build_seam_ds: Stage R1 of the dossier-85 Part-8 refactor.
+//
+// Builds the SeamDs for all seam curves -- the full N(C) node union per
+// curve (slit crossings from BOTH operands + boundary crossings per face
+// via face_trim_tester bisection), 1D-snapped to stable integer node ids,
+// ordered sub-arc list, and per-face real/phantom validity (C3).
+//
+// NO CONSUMER in R1. This function is always called but its result is only
+// inspected when KEEL_SEAMDS_DEBUG is set. If DS construction overhead
+// exceeds 5% of soak wall time it should be gated behind an env flag.
+// ---------------------------------------------------------------------------
+
+/// Collect the normalized [0,1] parameter values where `curve` crosses the
+/// trim boundary of `face` on `body`, using the same 192-sample + bisection
+/// pattern as `clip_partial_seam`. Returns crossing parameters (inside->
+/// outside and outside->inside transitions).
+fn boundary_crossing_params(
+    body: &Body,
+    face: FaceKey,
+    curve: &keel_geom::curve::Curve3,
+    closed: bool,
+) -> Vec<f64> {
+    use keel_geom::curve::Curve3;
+    let Some(tester) = face_trim_tester(body, face) else {
+        return Vec::new();
+    };
+    let tau = core::f64::consts::TAU;
+    let wrap = move |s: f64| if closed { s.rem_euclid(1.0) } else { s.clamp(0.0, 1.0) };
+    let eval: Box<dyn Fn(f64) -> keel_math::vec::Vec3> = match curve {
+        Curve3::Circle(c) => {
+            let c = c.clone();
+            Box::new(move |s: f64| c.point(tau * wrap(s)))
+        }
+        Curve3::Ellipse(e) => {
+            let e = e.clone();
+            Box::new(move |s: f64| e.point(tau * wrap(s)))
+        }
+        Curve3::Nurbs(n) => {
+            let n = n.clone();
+            let (d0, d1) = n.domain();
+            Box::new(move |s: f64| n.point(d0 + wrap(s) * (d1 - d0)))
+        }
+        _ => return Vec::new(),
+    };
+    let nseg = 192usize;
+    let cls: Vec<bool> = (0..=nseg)
+        .map(|k| tester(eval(k as f64 / nseg as f64)))
+        .collect();
+    let refine = |mut lo: f64, mut hi: f64| -> f64 {
+        let lo_in = tester(eval(lo));
+        for _ in 0..48 {
+            let mid = 0.5 * (lo + hi);
+            if tester(eval(mid)) == lo_in {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    };
+    let mut crossings = Vec::new();
+    for k in 0..nseg {
+        if cls[k] != cls[k + 1] {
+            let s = refine(k as f64 / nseg as f64, (k + 1) as f64 / nseg as f64);
+            crossings.push(s.rem_euclid(1.0));
+        }
+    }
+    crossings
+}
+
+/// Determine whether a sub-arc endpoint (given as a 3D point `p`) lies on
+/// the existing boundary of `face` in `body` (REAL) or floats free in the
+/// face's interior (PHANTOM). Uses the same discrimination as dossier 87:
+/// - REAL if `loop_fin_ending_at_point` finds a vertex within vtol (endpoint
+///   at a corner), OR `edge_on_face_containing` finds a boundary edge within
+///   vtol (endpoint mid-edge), OR `p` is within vtol of a face-loop vertex.
+/// - PHANTOM if none of the above.
+fn endpoint_on_face_boundary(body: &Body, face: FaceKey, p: keel_math::vec::Vec3, tol: f64) -> bool {
+    let vtol = tol.max(1e-7);
+    // Mid-edge interior check (covers arc/straight boundary edges).
+    if body.edge_on_face_containing(face, p, vtol).is_some() {
+        return true;
+    }
+    // Vertex-at-endpoint check (covers corners of the face boundary).
+    if body.loop_fin_ending_at_point(face, p, vtol).is_some() {
+        return true;
+    }
+    false
+}
+
+/// Per-face validity for one SeamCurve incidence: REAL if ANY sub-arc
+/// endpoint (lo or hi of any DsSubArc) is on the face's boundary; PHANTOM
+/// if ALL endpoints float free in the face's interior. The "any" rule is
+/// correct: if even one endpoint is on the boundary, the seam is correctly
+/// assigned to this face (it will split a boundary edge there). A fully-
+/// interior assignment is phantom.
+fn compute_face_validity(
+    body: &Body,
+    face: FaceKey,
+    arcs: &[DsSubArc],
+    tol: f64,
+) -> FaceValidity {
+    for arc in arcs {
+        if endpoint_on_face_boundary(body, face, arc.lo, tol) {
+            return FaceValidity::Real;
+        }
+        if endpoint_on_face_boundary(body, face, arc.hi, tol) {
+            return FaceValidity::Real;
+        }
+    }
+    FaceValidity::Phantom
+}
+
+/// Build the [`SeamDs`] for the given (already-filtered) seam list.
+/// Called in `assemble_boolean` after `build_seam_children`, before either
+/// `imprint_operand`. No consumer in R1.
+///
+/// N(C) per curve = union of:
+///   (1) Slit crossings from both periodic incident faces (same as
+///       `build_seam_children`, collected from `find_all_curve_seam_line_crossings`).
+///   (2) Boundary crossings per face via `face_trim_tester` bisection
+///       (the `clip_partial_seam` pattern, but per-face rather than joint).
+///       These are needed for C3 phantom detection and for the full dossier-65
+///       node set. Unlike `build_seam_children`, they ARE included here because
+///       the SeamDs is consumed only by the debug dump in R1, not by any
+///       imprint arm -- so the n>2 constraint from the crossing arm does not apply.
+///
+/// 1D snap: MIN_SEP_DS = 1e-6 (same as build_seam_children). Node ids are
+/// integer indices into the per-entry sorted node table.
+pub(crate) fn build_seam_ds(seams: &[SeamCurve], a: &Body, b: &Body, tol: f64) -> SeamDs {
+    const MIN_SEP_DS: f64 = 1e-6;
+    let etol = tol.max(1e-7);
+    let mut entries = Vec::with_capacity(seams.len());
+
+    for s in seams {
+        // --- 1. Collect raw parameter values for N(C) ---
+        let mut raw_ts: Vec<f64> = Vec::new();
+
+        // (1a) Slit crossings from periodic faces (both operands).
+        let a_periodic = matches!(
+            a.face_surface3(s.face_a),
+            Some(Surface3::Cylinder(_)) | Some(Surface3::Cone(_))
+        );
+        let b_periodic = matches!(
+            b.face_surface3(s.face_b),
+            Some(Surface3::Cylinder(_)) | Some(Surface3::Cone(_))
+        );
+        if a_periodic {
+            for (_ek, _p, t) in
+                a.find_all_curve_seam_line_crossings(s.face_a, &s.curve, etol)
+            {
+                raw_ts.push(t.rem_euclid(1.0));
+            }
+        }
+        if b_periodic {
+            for (_ek, _p, t) in
+                b.find_all_curve_seam_line_crossings(s.face_b, &s.curve, etol)
+            {
+                raw_ts.push(t.rem_euclid(1.0));
+            }
+        }
+        // For Circle/Ellipse seams with exactly 1 slit crossing: derive the
+        // antipodal node at t_P + 0.5 (same logic as build_seam_children).
+        if raw_ts.len() == 1 {
+            let is_conic = matches!(
+                &s.curve,
+                keel_geom::curve::Curve3::Circle(_) | keel_geom::curve::Curve3::Ellipse(_)
+            );
+            if is_conic {
+                let t_antipode = (raw_ts[0] + 0.5).rem_euclid(1.0);
+                raw_ts.push(t_antipode);
+            }
+        }
+
+        // (1b) Boundary crossings per face via face_trim_tester bisection.
+        // These expand N(C) beyond the slit-crossing set so every node where
+        // the curve transitions in/out of a face's trim region is captured.
+        for t in boundary_crossing_params(a, s.face_a, &s.curve, s.closed) {
+            raw_ts.push(t);
+        }
+        for t in boundary_crossing_params(b, s.face_b, &s.curve, s.closed) {
+            raw_ts.push(t);
+        }
+
+        // --- 2. 1D snap: sort, merge within MIN_SEP_DS, wrap-dedup ---
+        raw_ts.sort_by(|x, y| x.partial_cmp(y).unwrap_or(core::cmp::Ordering::Equal));
+        raw_ts.dedup_by(|b_val, a_val| {
+            let diff = *b_val - *a_val;
+            diff <= MIN_SEP_DS || (1.0 - diff) <= MIN_SEP_DS
+        });
+        // Wrap dedup: last and first within MIN_SEP_DS across the 0/1 seam.
+        if raw_ts.len() >= 2 {
+            let first = raw_ts[0];
+            let last = *raw_ts.last().unwrap();
+            if (1.0 - last + first) <= MIN_SEP_DS {
+                raw_ts.pop();
+            }
+        }
+
+        // Assign stable integer node ids (index in the sorted snapped list).
+        let n = raw_ts.len();
+        let node_ids: Vec<u32> = (0..n as u32).collect();
+        let node_pts: Vec<keel_math::vec::Vec3> = raw_ts
+            .iter()
+            .map(|&t| curve_point(&s.curve, t.rem_euclid(1.0)))
+            .collect();
+        let node_ts: Vec<f64> = raw_ts.clone();
+
+        // --- 3. Build ordered sub-arc list ---
+        let sub_arcs: Vec<DsSubArc> = if n >= 2 {
+            (0..n)
+                .map(|i| {
+                    let lo_id = i as u32;
+                    let hi_id = ((i + 1) % n) as u32;
+                    let t_lo = node_ts[i];
+                    let t_hi = if i + 1 < n {
+                        node_ts[i + 1]
+                    } else {
+                        node_ts[0] + 1.0 // wrap-around arc
+                    };
+                    let lo = node_pts[i];
+                    let hi = node_pts[hi_id as usize];
+                    DsSubArc { lo_id, hi_id, lo, hi, t_lo, t_hi }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        // --- 4. Per-face validity (C3): real vs phantom ---
+        // A face incidence is REAL if any sub-arc endpoint lies on the face's
+        // existing boundary edges. PHANTOM if all endpoints float free in the
+        // face's interior.
+        // When there are no sub-arcs (n<2), fall back to: REAL if
+        // on_boundary_a/b is set (the seam lies on an existing edge), else
+        // PHANTOM (no structural boundary relationship to check).
+        let face_a_validity = if sub_arcs.is_empty() {
+            if s.on_boundary_a { FaceValidity::Real } else { FaceValidity::Phantom }
+        } else {
+            compute_face_validity(a, s.face_a, &sub_arcs, tol)
+        };
+        let face_b_validity = if sub_arcs.is_empty() {
+            if s.on_boundary_b { FaceValidity::Real } else { FaceValidity::Phantom }
+        } else {
+            compute_face_validity(b, s.face_b, &sub_arcs, tol)
+        };
+
+        entries.push(DsEntry {
+            node_ids,
+            node_pts,
+            node_ts,
+            sub_arcs,
+            face_a_validity,
+            face_b_validity,
+        });
+    }
+
+    SeamDs { entries }
+}
+
+/// Env-gated debug dump for the SeamDs (KEEL_SEAMDS_DEBUG=1).
+/// Prints per-boolean summary: curves, nodes, sub-arcs, real/phantom.
+fn dump_seam_ds(seams: &[SeamCurve], ds: &SeamDs) {
+    let total_nodes: usize = ds.entries.iter().map(|e| e.node_ids.len()).sum();
+    let total_arcs: usize = ds.entries.iter().map(|e| e.sub_arcs.len()).sum();
+    eprintln!(
+        "SEAMDS curves={} total_nodes={} total_arcs={}",
+        ds.len(),
+        total_nodes,
+        total_arcs,
+    );
+    for (i, (s, e)) in seams.iter().zip(ds.entries.iter()).enumerate() {
+        let curve_tag = match &s.curve {
+            keel_geom::curve::Curve3::Circle(_) => "Circle",
+            keel_geom::curve::Curve3::Ellipse(_) => "Ellipse",
+            keel_geom::curve::Curve3::Line(_) => "Line",
+            keel_geom::curve::Curve3::Nurbs(_) => "Nurbs",
+        };
+        eprintln!(
+            "  seam[{}] {} closed={} face_a={:?}({:?}) face_b={:?}({:?}) nodes={} arcs={}",
+            i,
+            curve_tag,
+            s.closed,
+            s.face_a,
+            e.face_a_validity,
+            s.face_b,
+            e.face_b_validity,
+            e.node_ids.len(),
+            e.sub_arcs.len(),
+        );
+        for (j, arc) in e.sub_arcs.iter().enumerate() {
+            eprintln!(
+                "    arc[{}] node{}->node{} t=[{:.6},{:.6}] lo=[{:.6},{:.6},{:.6}] hi=[{:.6},{:.6},{:.6}]",
+                j,
+                arc.lo_id,
+                arc.hi_id,
+                arc.t_lo,
+                arc.t_hi,
+                arc.lo.x,
+                arc.lo.y,
+                arc.lo.z,
+                arc.hi.x,
+                arc.hi.y,
+                arc.hi.z,
+            );
+        }
     }
 }
 
