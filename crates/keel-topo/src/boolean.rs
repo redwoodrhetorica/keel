@@ -9594,17 +9594,18 @@ fn imprint_operand(
                 } else {
                     None
                 };
-                // PHANTOM skip: this seam copy belongs to a different face pair.
-                // Don't imprint it here; the correct copy imprints on the other face.
-                if ds_consume {
-                    if let Some((FaceValidity::Phantom, _)) = &ds_verdict {
-                        DS_PHANTOM.with(|c| c.set(c.get() + 1));
-                        if std::env::var("KEEL_SEAMDS_DEBUG").is_ok() {
-                            eprintln!("SEAMDS_R2 seam[{}] PHANTOM skip", comp[0]);
-                        }
-                        continue;
-                    }
-                }
+                // NOTE (dossier 85 Part 10 R2b): Phantom-skip for CLOSED seams is
+                // categorically wrong. For the ring face (e.g. the planar cap of a
+                // cyl/plane operation), compute_face_validity returns Phantom because
+                // the circle seam is entirely interior to the large plane face -- none
+                // of the sub-arc endpoints land on the plane's existing boundary edges.
+                // But that is expected: a ring imprint CREATES NEW boundary; it does
+                // not split an existing edge. Phantom-skipping the ring face causes
+                // the stitch to find no seam coedge on the plane side, yielding
+                // "shell-closure invariant violated" in 157/162 regression seeds in
+                // the R2 A/B comparison (soak-agentR2-off vs soak-agentR2-on).
+                // The Phantom discrimination is only meaningful for OPEN seams (dossier
+                // 87 wrong-face SSI copies on large planar faces). Removed here.
                 // DS-derived arcs for the arms: Some when flag on AND Real AND >=2 arcs.
                 let ds_arcs: Option<Vec<SubArc>> = ds_verdict.and_then(|(v, arcs)| {
                     if v == FaceValidity::Real && arcs.len() >= 2 {
@@ -9650,37 +9651,25 @@ fn imprint_operand(
                         working.imprint_closed_curve_crossing(target, curve, tol)
                     }
                 } else {
-                    // Ring arm: use DS arcs when available (R2, flag on AND Real).
-                    // The ring arm was previously parked (dossier 85 Part 7) because
-                    // it caused intra-operation Topo cascades. The PHANTOM skip above
-                    // now filters out the wrong-face copies; the remaining Real entries
-                    // have sub-arc endpoints that ARE on the face's existing boundary,
-                    // so ring_canonical's canonical seam vertex lands on a known edge
-                    // and the downstream open-chain imprints see a consistent boundary.
-                    if let Some(ref arcs) = ds_arcs {
-                        DS_CONSUMED.with(|c| c.set(c.get() + 1));
-                        if std::env::var("KEEL_SEAMDS_DEBUG").is_ok() {
-                            eprintln!(
-                                "SEAMDS_R2 seam[{}] ring consumed n_arcs={}",
-                                comp[0],
-                                arcs.len()
-                            );
-                        }
-                        match working.imprint_closed_curve_ring_canonical(
-                            target, curve, arcs, tol,
-                        ) {
-                            Ok(r) => Ok(r),
-                            Err(TopoError::Precondition(_)) => {
-                                if ds_consume { DS_FALLBACK.with(|c| c.set(c.get() + 1)); }
-                                working.imprint_closed_curve(target, curve, tol)
-                            }
-                            Err(e) => Err(e),
-                        }
+                    // Ring arm: ring_canonical PARKED (dossier 85 Parts 7 + R2b).
+                    // Reasons ring_canonical cannot fire:
+                    //   (a) When face is Phantom: phantom-skip was removed (R2b fix 1)
+                    //       but ds_arcs is None (Real check fails), so ring_canonical
+                    //       never sees it. Falls through to legacy below.
+                    //   (b) When face is Real+arcs: ring_canonical fires but causes
+                    //       intra-operation Topo cascades (seam vertex at canonical
+                    //       P_slit != curve.point(0) breaks downstream open-chain
+                    //       imprints within the same boolean -- dossier 85 Part 7).
+                    //   R2b fix 2: explicitly park ring_canonical here (gate with
+                    //   `if false &&`) so ALL ring-arm paths use the legacy
+                    //   imprint_closed_curve, making flag ON byte-identical to flag
+                    //   OFF for the ring arm. Only the crossing arm gets DS improvement.
+                    if false && ds_arcs.is_some() {
+                        // ring_canonical parked -- unreachable
+                        unreachable!()
                     } else {
-                        // Legacy ring arm (flag off, or no DS arcs available).
-                        // Ring_canonical parked: see dossier 85 Part 7. With the
-                        // PHANTOM skip above, this path fires only when the DS
-                        // is absent (flag off) or the arcs list is empty.
+                        // Legacy ring arm: always use imprint_closed_curve.
+                        // This is byte-identical to pre-R2 behavior for ring faces.
                         if ds_consume { DS_FALLBACK.with(|c| c.set(c.get() + 1)); }
                         if false && canonical_children.is_some() {
                             unreachable!()

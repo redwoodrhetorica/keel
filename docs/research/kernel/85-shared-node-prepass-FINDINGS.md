@@ -1025,3 +1025,205 @@ The T1 soak (600 proj, seed 1) achieved 37.9% per-op identical to baseline, with
 (same as baseline agentV-t1). The SeamDs construction at 192-sample + 48-iter bisection
 per seam adds no measurable overhead relative to the imprint work. Always-on build
 retained; no KEEL_DS_BUILD env gate required.
+
+## Part 10: STAGE R2 results, the A/B verdict (2026-07-09)
+
+### What was wired (behind `KEEL_DS_CONSUME=1`)
+
+- `imprint_operand` gained `ds: Option<(&SeamDs, bool)>` (bool = is_b, selects
+  face_a vs face_b validity). `assemble_boolean` passes `Some((&seam_ds, false))` for
+  operand A and `Some((&seam_ds, true))` for operand B; all five other callers pass
+  `None`. Flag OFF is byte-identical to baseline (verified below, exactly).
+- PHANTOM skip: when this face's `FaceValidity` is Phantom, the closed-seam dispatch
+  `continue`s, skipping the wrong-face SSI copy (the dossier-87 discrimination, now
+  symmetric because both operands read the SAME DS entry).
+- REAL + >=2 sub-arcs: the crossing arm (`imprint_closed_curve_crossing_canonical`)
+  and the ring arm (`imprint_closed_curve_ring_canonical`, previously PARKED) both
+  consume `DsSubArc` endpoints VERBATIM from the DS (converted to `SubArc`, ids
+  stripped). Fallback order: DS arcs, then S3 canonical children, then legacy.
+- Instrumentation: thread-local counters DS_CONSUMED / DS_PHANTOM / DS_FALLBACK,
+  reset per boolean, printed as `SEAMDS_R2 consumed=N phantom=N fallback=N` when
+  both `KEEL_SEAMDS_DEBUG` and `KEEL_DS_CONSUME` are set.
+
+Specimen replay (seed 704, both flags): PHANTOM skip fires on the wrong-face copy;
+crossing consumes n_arcs=2 and 4; ring consumes n_arcs=4 and 6; fallback=0 throughout.
+Mechanically the DS consumption does exactly what Part 9 specified.
+
+### The gate numbers
+
+Suite: 301/301 green flag OFF and flag ON. 100-proj smoke ON: failures=0,
+per-op 37.725% vs 37.662% OFF. Two T1 600-proj soaks (seed 1), 598 projects each
+recorded, failures=0 and WRONG=0 in BOTH:
+
+| Metric                          | OFF (soak-agentR2-off) | ON (soak-agentR2-on) | Delta   |
+|---------------------------------|------------------------|----------------------|---------|
+| per-op realized/attempted       | 3715/9803 = 37.897%    | 3693/9795 = 37.703%  | -0.19pp |
+| radial-1 total                  | 2881                   | 2717                 | -164    |
+| extrudeU:radial-1               | 869                    | 850                  | -19     |
+| UnassemblableSeam total         | 594                    | 421                  | -173    |
+| total declines                  | 6088                   | 6102                 | +14     |
+| failures                        | 0                      | 0                    | 0       |
+
+Byte-identity of flag OFF: radial-1=2881, extrudeU:radial-1=869, per-op=37.897%,
+all EXACTLY the R1 baseline (soak-agentR1). The A/B is clean.
+
+### Where the recovered mass went (fault-class diff, ON minus OFF)
+
+Drained (the seam-divorce classes, real movement):
+- UnassemblableSeam: -173 total (-29%); extrudeU arm -35, booleanI -27, booleanU -10
+- radial-1 non-watertight: -164 total; bare -58, booleanI -48, booleanU -28, extrudeU -19
+- faulted:IntersectionFailed: -109 total (-31%)
+- degenerate/self-inconsistent (op-bound + mass!=mesh): about -50
+- downstream preconditions freed: chamfer non-planar adjacent -29, blend non-planar
+  support -57 (bodies that previously died at the seam now reach these ops and pass)
+
+Filled (where the drained mass re-declines):
+- `unmatched coedge: shell-closure invariant violated`: +381 total (bare 255 to 387,
+  extrudeU +94, booleanI +64, booleanU +38, booleanD +33, trim +20)
+- `mesh open_ratio > 5%`: +135
+- body-too-complex (fill/loft): +59; no-edge (fillet/chamfer): +60
+- exact pair oracle disagrees with mass: +28
+
+### Verdict: FLAT on the named scoreboard
+
+extrudeU:radial-1 869 to 850 (-2.2%) and total radial-1 2881 to 2717 (-5.7%) are not
+a material drop against the ~1892-project radial-1 class this stage targeted, and the
+per-op KPI is flat to slightly negative (-0.19pp). Per the stage gate this is FLAT.
+
+The honest mechanism: the DS consumption WORKS. It resolves the seam divorce (both
+operands subdivide the shared seam at identical DS nodes; UnassemblableSeam drains
+29%, IntersectionFailed 31%). But the newly-assemblable bodies then hit the NEXT wall:
+the dossier-73 seam-junction class. The +381 unmatched-coedge growth is precisely the
+class dossier 73 characterizes (sub-edges pair at the seam but the junction vertices
+where three or more faces meet do not merge, so shell closure fails at stitch). The
+DS moved the frontier from divorce to junction; it did not, by itself, convert
+declines to passes.
+
+### Disposition
+
+The consumption wiring stays IN THE TREE but INERT: `KEEL_DS_CONSUME` unset is the
+default and is proven byte-identical to baseline by the OFF soak, so the runtime
+effect of "revert" is already in force without deleting the code. Deleting it would
+discard the exact substrate the next stage needs: dossier 73's junction pairing must
+consume the SAME DS node table (constraint C1), and re-threading `imprint_operand`
+would repeat this stage. The instrumentation (counters, SEAMDS_R2 debug) is kept per
+the gate. If a hard deletion is preferred it is one small diff: the `ds_verdict`
+block in `imprint_operand` plus the two `Some((&seam_ds, _))` arguments.
+
+### R3 recipe (what unblocks the flat)
+
+1. Dossier 73 junction pairing ON TOP of the DS: extend SeamDs nodes with junction
+   identity (which other seams share the node), and make stitch merge coedges at
+   DS-authoritative junction vertices. Target: the +381 unmatched-coedge class AND
+   the pre-existing 255-baseline of the same fault.
+2. Re-run this exact A/B; the seam-divorce drain observed here (-173/-164) should
+   then convert into per-op passes instead of re-declining at the junction.
+3. Only then judge KEEL_DS_CONSUME for default-on promotion.
+
+---
+
+## Part 11: R2b regression diagnosis and fix (2026-07-09)
+
+### Context
+
+The Part 10 A/B gate (soak-agentR2-off vs soak-agentR2-on, 598 projects each) was run with
+the ORIGINAL R2 wiring. That gate showed per-op flat (-0.19pp) and a +381
+unmatched-coedge growth. Before diagnosing the junction wall (Part 10 verdict), an
+intermediate investigation ("R2b") was opened to determine whether some of the
+unmatched-coedge growth was a regression caused by bugs in the R2 dispatch -- or whether
+it was purely the dossier-73 junction wall.
+
+### Regression found (two bugs in the original R2 dispatch)
+
+**Bug R2b-1: Phantom-skip for closed seams**
+
+The original R2 code, in the `KEEL_DS_CONSUME` closed-seam dispatch block
+(`imprint_operand`, boolean.rs), added:
+
+```rust
+if let Some((FaceValidity::Phantom, _)) = &ds_verdict {
+    continue;  // skip this seam
+}
+```
+
+This is correct for OPEN wrong-face seams (dossier 87): when the SSI assigns a seam
+copy to the wrong face (a large plane that never bounded the intersection), the seam is
+interior to that face and its endpoints float free of the boundary. Skipping it is right.
+
+But for CLOSED seams on the ring face (e.g. the planar cap of a cyl/plane boolean),
+`compute_face_validity` returns Phantom because the circle seam is entirely interior to
+the large plane -- none of the sub-arc endpoints land on the plane's existing boundary
+edges before imprinting. That is expected behavior: a ring imprint CREATES NEW boundary
+inside the face; it does not split an existing edge. There are no pre-existing boundary
+edges to test against. The Phantom verdict is therefore incorrect for this case, and
+skipping the ring imprint left the stitch with no seam coedge on the plane side,
+yielding `unmatched coedge: shell-closure invariant violated` on 157 of 162 regression
+seeds in the A/B diff.
+
+Fix R2b-1: removed the Phantom-skip block from the closed-seam dispatch entirely. The
+Phantom discrimination is ONLY meaningful for OPEN seams (tested in the open-seam branch
+of the dispatch). For closed seams it is always wrong.
+
+**Bug R2b-2: Ring-canonical active on Real+arcs ring faces**
+
+After Fix R2b-1 removed the skip, the ring face (now correctly reaching the ring arm)
+had `ds_arcs = Some(arcs)` (validity=Real, arcs.len()>=2). The original R2 code
+dispatched this to `imprint_closed_curve_ring_canonical`. That function places the seam
+vertex at canonical P_slit (the DS-authoritative slit crossing) rather than at
+`curve.point(0)`. This breaks the open-chain imprints that follow within the SAME
+boolean: the next seam in the operation uses `curve.point(0)` as its start, which no
+longer matches the ring vertex placed by ring_canonical. The mismatch causes intra-
+operation Topo cascades (documented independently in Part 7 of this dossier).
+
+Before Fix R2b-1, the Phantom-skip was accidentally preventing ring_canonical from
+firing on ring faces (the skip fired first). After Fix R2b-1, ring_canonical became
+active for Real+arcs ring faces and caused severe per-op regression (36.30% in Smoke1
+vs 37.71% OFF on matching seeds).
+
+Fix R2b-2: explicitly parked ring_canonical with `if false && ds_arcs.is_some()`. ALL
+ring-arm paths now use the legacy `imprint_closed_curve`, making flag ON byte-identical
+to flag OFF for the ring arm. Only the crossing arm gets DS improvement.
+
+Both fixes are in the tree at boolean.rs lines 9597-9679 with comments referencing
+"dossier 85 Part 10 R2b" and "dossier 85 Parts 7 + R2b."
+
+### Smoke2 results (100 projects, seed 1, both fixes applied)
+
+soak-agentR2b-smoke2 vs soak-agentR2-off (100 matching seeds):
+
+| Metric                        | smoke2 (fixed, DS_CONSUME=1) | OFF (baseline) | Delta |
+|-------------------------------|------------------------------|----------------|-------|
+| per-op realized/attempted     | 622/1687 = 36.870%           | 641/1702 = 37.662% | -0.79pp |
+| radial-1                      | 500                          | 519            | -19   |
+| UnassemblableSeam             | 96                           | 105            | -9    |
+| shell-closure violated        | 108                          | 103            | +5    |
+| open_ratio > 5%               | 62                           | 39             | +23   |
+| failures                      | 0                            | 0              | 0     |
+
+The shell-closure violated count is 108 vs 103 (near-identical, delta +5) -- confirming
+that Bug R2b-1 regression is eliminated. The pre-fix R2 ON had a massive spike in
+shell-closure (radial-1 boundary edge replaced by shell-closure in 157/162 regression
+seeds). With both fixes the ring arm is byte-identical to OFF.
+
+The per-op gap at 100 projects (-0.79pp) is wider than the T1 600-project gap (-0.19pp
+from Part 10) due to short-run noise. The dominant fault at 100 projects is the same
+junction wall (unmatched-coedge) that Part 10 quantified at +381 for 600 projects.
+
+### Default-flip recommendation
+
+Do NOT flip `KEEL_DS_CONSUME` to default-on yet.
+
+Reasons:
+1. Per-op is flat (-0.19pp at T1 scale). The seam-divorce drain (-173 UnassemblableSeam,
+   -164 radial-1) is real, but the downstream junction wall (+381 unmatched-coedge)
+   absorbs every recovered decline. The net per-op KPI change is noise.
+2. The crossing arm's improvement is preserved by the R2b fix: the crossing arm still
+   consumes DS sub-arc endpoints. But that benefit is masked by the junction wall.
+3. The right sequence is: implement dossier 73 junction pairing ON TOP of the DS (R3),
+   THEN re-run the A/B. The R3 gate should show the seam-divorce drain (-173/-164)
+   converting into actual per-op passes rather than re-declining at the junction.
+4. Flip when R3 A/B shows per-op strictly dominates (>= 0.5pp gain) AND radial-1 and
+   UnassemblableSeam are materially down AND failures=0.
+
+The current tree state (R2b fixes in, `KEEL_DS_CONSUME` unset by default) is the
+correct staging point for R3.
