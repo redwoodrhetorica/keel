@@ -1209,21 +1209,95 @@ The per-op gap at 100 projects (-0.79pp) is wider than the T1 600-project gap (-
 from Part 10) due to short-run noise. The dominant fault at 100 projects is the same
 junction wall (unmatched-coedge) that Part 10 quantified at +381 for 600 projects.
 
+### T1 gate (soak-agentR2b, both fixes, KEEL_DS_CONSUME=1): 301-seed seed-matched result
+
+The T1 600-project soak stalled at 301 projects (environmental: the dispatcher exited
+and one worker hung; output files stopped updating). The 301 completed projects were
+seed-matched EXACTLY against the same seeds in soak-agentR2-off, so the comparison is
+a valid A/B despite the truncation:
+
+| Metric                    | ON (fixed, 301 seeds) | OFF (same 301 seeds) | Delta    |
+|---------------------------|-----------------------|----------------------|----------|
+| per-op realized/attempted | 1761/4733 = 37.207%   | 1774/4749 = 37.355%  | -0.148pp |
+| radial-1                  | 1391                  | 1409                 | -18      |
+| UnassemblableSeam         | 275                   | 283                  | -8       |
+| shell-closure violated    | 302                   | 295                  | +7       |
+| open_ratio > 5%           | 156                   | 114                  | +42      |
+| total declines            | 2972                  | 2975                 | -3       |
+| failures                  | 0                     | 0                    | 0        |
+
+Findings:
+
+1. **The regression is eliminated at T1 scale.** Shell-closure is +7 (noise) vs the
+   pre-fix +381 (600 proj). Bug R2b-1's fault-class flood is gone.
+2. **The pre-fix "drain" was mostly an artifact of the bug.** The original R2 ON showed
+   radial-1 -164 and UnassemblableSeam -173; with the bugs fixed the honest improvement
+   is radial-1 -18 and UnassemblableSeam -8. Most of the pre-fix movement was the
+   phantom-skip RELABELING radial-1 declines as shell-closure faults (the seam coedge
+   was missing entirely instead of unpaired), not bodies being recovered.
+3. **The remaining honest improvement comes from the crossing arm** (DS sub-arc
+   consumption on the crossing face), and it is real but small.
+4. **Per-op does not dominate**: -0.148pp on identical seeds. The recovered bodies
+   re-decline at the mesh/junction wall (open_ratio +42). Because ON trails OFF on the
+   exact same seed set, the full-bank per-op >= 37.90% gate target is unreachable; the
+   gate outcome is determined without completing the remaining 299 seeds.
+
+Gate verdict: failures=0 PASS, DECLINE-never-WRONG PASS, per-op dominance FAIL.
+
 ### Default-flip recommendation
 
 Do NOT flip `KEEL_DS_CONSUME` to default-on yet.
 
 Reasons:
-1. Per-op is flat (-0.19pp at T1 scale). The seam-divorce drain (-173 UnassemblableSeam,
-   -164 radial-1) is real, but the downstream junction wall (+381 unmatched-coedge)
-   absorbs every recovered decline. The net per-op KPI change is noise.
-2. The crossing arm's improvement is preserved by the R2b fix: the crossing arm still
-   consumes DS sub-arc endpoints. But that benefit is masked by the junction wall.
+1. Per-op does not dominate: -0.148pp on 301 identical seeds (post-fix T1). The honest
+   crossing-arm drain (radial-1 -18, UnassemblableSeam -8) is real but small, and the
+   recovered bodies re-decline at the downstream junction/mesh wall (open_ratio +42).
+2. The Part 10 headline drain (-173/-164) was mostly the phantom-skip bug's fault-class
+   relabeling, not recovery; the honest post-fix numbers above supersede it.
 3. The right sequence is: implement dossier 73 junction pairing ON TOP of the DS (R3),
-   THEN re-run the A/B. The R3 gate should show the seam-divorce drain (-173/-164)
-   converting into actual per-op passes rather than re-declining at the junction.
+   THEN re-run the A/B. The R3 gate should show the crossing-arm drain converting into
+   actual per-op passes rather than re-declining downstream.
 4. Flip when R3 A/B shows per-op strictly dominates (>= 0.5pp gain) AND radial-1 and
    UnassemblableSeam are materially down AND failures=0.
 
 The current tree state (R2b fixes in, `KEEL_DS_CONSUME` unset by default) is the
 correct staging point for R3.
+
+## Part 12: R3 gate FAILS, and the funnel's third wall is the MESH
+
+R3 (Phase-1b DS-node junction pre-split, gated by KEEL_DS_CONSUME) scored on
+595 seeds against the same-seed byte-identical baseline:
+
+| metric | OFF | ON | delta |
+|---|---|---|---|
+| per-op | 37.80% | 37.41% | -0.38pp |
+| radial-1 | 2881 | 2903 | +22 |
+| unmatched coedge | 609 | 662 | +53 |
+| UnassemblableSeam | 594 | 544 | -50 |
+| mesh open_ratio | 219 | 311 | +92 |
+| WRONG | 0 | 0 | held |
+
+VERDICT: no dominance, flag stays default-OFF, mainline unaffected.
+
+THE FINDING: open_ratio +92 is the LARGEST delta in the run. The junction
+pre-split does close stitch-side seams (UnassemblableSeam -50), but the
+bodies then fail on the MESH rather than on topology. Across R2 -> R2b -> R3
+the same mass has now been tracked through three layers:
+
+  seam divorce  --R2-->  unmatched coedge  --R3-->  mesh open_ratio
+
+This retires the working assumption that the seam family is a purely
+topological problem. The terminal wall is the conforming tessellation: faces
+split at DS nodes produce sub-edges the mesher does not stitch conformally,
+so a topologically-closed body still reports an open mesh.
+
+NOTE ON TRIAGE: cluster_declines.py files "AssemblyFailed/non-watertight
+result (mesh open_ratio > 5%)" (~1850 declines, 3.0% of bank) in the UNMAPPED
+bucket with no dossier hint. That classification is wrong: it is not an
+independent family, it is the terminal layer of THIS funnel. Map it to 77b +
+this dossier.
+
+R4 (was: delete legacy subdivision) is DEFERRED. The next stage is the mesh
+layer: make tessellate_face_watertight conform across DS-split sub-edges.
+Entry points: 77b crack machinery, the Add-339 sphere-cap gap, and the
+open_ratio repro seeds this run generated.

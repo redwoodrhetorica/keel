@@ -9157,6 +9157,9 @@ fn imprint_operand(
     let mut working = body.clone();
     let mut seam_edges = Vec::new();
     let etol = tol.max(1e-7);
+    // R3 (dossier 85 Part 11): checked once per imprint_operand call so the
+    // Phase-1b DS-node pre-split and Phase-2 DS dispatch both read the same value.
+    let ds_consume = std::env::var("KEEL_DS_CONSUME").is_ok();
 
     // Group seam indices by their face on this operand. A seam already
     // lying on this side's boundary topology imprints nothing here.
@@ -9286,6 +9289,120 @@ fn imprint_operand(
                     working.set_edge_arc_sweep(out.edge_b, s - rel);
                 }
             }
+        }
+    }
+
+    // Phase 1b (R3, dossier 85 Part 11): DS-node pre-split for closed seams.
+    //
+    // When KEEL_DS_CONSUME=1, the SeamDs carries the authoritative junction
+    // node positions for every closed seam (the N(C) union from BOTH operands'
+    // slit crossings + boundary crossings). After the R2 crossing arm, both
+    // operands materialize arc vertices at those DS node positions. However,
+    // at a JUNCTION -- a point where the seam curve meets an existing edge of
+    // the target face -- the existing edge is NOT yet split at the DS node.
+    // The stitch then finds a seam coedge endpoint that has no matching vertex
+    // on the adjacent face's boundary, yielding "unmatched coedge: shell-
+    // closure invariant violated" (+381 declines in the R2 A/B, Part 10).
+    //
+    // Fix: for each closed seam group where DS validity is Real, for each DS
+    // node point, if that node lies strictly interior to any boundary edge of
+    // the target face, pre-split that edge at the node (with arc_sweep
+    // propagation). Both operands read the SAME DS node table, so both split
+    // the same junction edge at the same position: the stitch then has
+    // identically-positioned vertices to pair. This is the Phase-1 pre-split
+    // pattern (open-seam corners) extended to DS nodes on closed seams.
+    //
+    // Only active under KEEL_DS_CONSUME=1. Flag OFF is byte-identical to the
+    // pre-R3 state. DECLINE-never-WRONG is preserved: a failed split (StaleKey
+    // etc.) is silently skipped; the downstream imprint arm still runs and the
+    // gate catches any mis-assembly.
+    if ds_consume {
+        // Collect the (face, ds_node_pts) pairs for all closed-seam groups
+        // where DS validity is Real. Group by face so we split each face once
+        // per node (deduped by proximity), even when multiple seams share a face.
+        let mut face_ds_nodes: std::collections::BTreeMap<u64, (FaceKey, Vec<Vec3>)> =
+            std::collections::BTreeMap::new();
+        for (face_id, (face, members)) in &groups {
+            for &i in members {
+                if !seams[i].closed {
+                    continue;
+                }
+                let Some((sds, is_b)) = ds else {
+                    continue;
+                };
+                let Some(entry) = sds.entries.get(i) else {
+                    continue;
+                };
+                let validity = if is_b {
+                    entry.face_b_validity
+                } else {
+                    entry.face_a_validity
+                };
+                if validity != FaceValidity::Real || entry.node_pts.is_empty() {
+                    continue;
+                }
+                let slot = face_ds_nodes
+                    .entry(*face_id)
+                    .or_insert((*face, Vec::new()));
+                for &pt in &entry.node_pts {
+                    if !slot.1.iter().any(|q: &Vec3| (*q - pt).norm() <= etol) {
+                        slot.1.push(pt);
+                    }
+                }
+            }
+        }
+        // For each (face, nodes) pair, split any face boundary edge that
+        // contains a DS node strictly in its interior.
+        //
+        // SLIT GUARD (the dossier-86 is_slit predicate, inverted): a DS node
+        // that lies on the face's own periodic SLIT edge (all radial fins in
+        // ONE loop, or radial-1) must NOT be pre-split here -- the crossing
+        // arm owns slit subdivision, and pre-splitting the slit at P defeats
+        // it (the arm's own split then misroutes and the 2-fin search fails;
+        // 14 suite tests regressed: block_minus_cylinder_blind_hole et al
+        // with flux-inconsistency). Genuine JUNCTION edges (prior-boolean
+        // edges where the seam meets the face boundary) have radial fins in
+        // TWO DIFFERENT loops and remain valid split targets.
+        let seamds_debug = std::env::var("KEEL_SEAMDS_DEBUG").is_ok();
+        let mut r3_splits = 0u32;
+        for (_, (face, nodes)) in face_ds_nodes {
+            for pt in nodes {
+                if let Some(edge) = working.edge_on_face_containing(face, pt, etol) {
+                    let is_slit = working.edges.get(edge).is_some_and(|e| {
+                        match e.radial.as_slice() {
+                            [] => false,
+                            [_] => true,
+                            [f0, ..] => {
+                                let lp0 = working.fins.get(*f0).map(|f| f.owner);
+                                e.radial
+                                    .iter()
+                                    .all(|&fk| working.fins.get(fk).map(|f| f.owner) == lp0)
+                            }
+                        }
+                    });
+                    if is_slit {
+                        continue;
+                    }
+                    let conic = conic_arc_split_rel(&working, edge, pt, etol);
+                    if let Ok(out) = working.split_edge_raw(edge, pt) {
+                        r3_splits += 1;
+                        if seamds_debug {
+                            eprintln!(
+                                "SEAMDS_R3 junction-split at [{:.6},{:.6},{:.6}] conic={}",
+                                pt.x, pt.y, pt.z,
+                                conic.is_some()
+                            );
+                        }
+                        if let Some((rel, s)) = conic {
+                            working.set_edge_arc_sweep(out.edge_a, rel);
+                            working.set_edge_arc_sweep(out.edge_b, s - rel);
+                        }
+                    }
+                }
+            }
+        }
+        if seamds_debug && r3_splits > 0 {
+            eprintln!("SEAMDS_R3 total junction-splits={r3_splits}");
         }
     }
 
@@ -9568,7 +9685,7 @@ fn imprint_operand(
                 //              per-arm recomputation.
                 //   No DS / no arcs => legacy fallback (counted separately).
                 // Flag OFF: byte-identical to the pre-R2 state.
-                let ds_consume = std::env::var("KEEL_DS_CONSUME").is_ok();
+                // (ds_consume is now hoisted to the start of imprint_operand for R3)
                 // Resolve the DS entry and this face's validity when flag is on.
                 let ds_verdict: Option<(FaceValidity, Vec<SubArc>)> = if ds_consume {
                     ds.and_then(|(sds, is_b)| {
