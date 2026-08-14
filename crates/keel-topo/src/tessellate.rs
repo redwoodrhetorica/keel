@@ -171,7 +171,9 @@ impl Body {
                 Surface3::Torus(t) => self
                     .tessellate_torus_conforming(face, t, sense, tol)
                     .unwrap_or_default(),
-                Surface3::Sphere(_) => Vec::new(),
+                Surface3::Sphere(s) => self
+                    .tessellate_sphere_cap_conforming(face, s.frame.origin, s.radius, sense, tol)
+                    .unwrap_or_default(),
             },
             _ => Vec::new(),
         };
@@ -2231,6 +2233,157 @@ impl Body {
             let ctr = (a + b + c) * (1.0 / 3.0);
             let w = ctr - origin;
             let radial = (w - ez * w.dot(ez)) * sgn;
+            if (b - a).cross(c - a).dot(radial) >= 0.0 {
+                out.push([a, b, c]);
+            } else {
+                out.push([a, c, b]);
+            }
+        }
+        Some(out)
+    }
+
+    /// Conforming tessellation of a SINGLE-LOOP sphere face: fan from an
+    /// interior apex to the shared boundary polyline, then GREEN-refine the
+    /// spokes with each new vertex re-projected onto the sphere. Boundary edges
+    /// are NEVER split, so the rim stays vertex-for-vertex identical to every
+    /// neighbouring face (the Add-365 rule); adjacent fan triangles split their
+    /// shared spoke at the same projected midpoint, so the interior conforms too.
+    ///
+    /// Spheres were the last surface with no conforming mesher at all
+    /// (`Sphere(_) => Vec::new()`), and the crack census measured them as the
+    /// worst per-face offender by 3x (414 odd-use edges/face). The Add-340 draft
+    /// of this was reverted for a 100x runtime blowup, so the refinement here is
+    /// bounded twice: by the angular target and by a hard triangle budget.
+    ///
+    /// Returns None (caller keeps the proven non-conforming mesh) for multi-loop
+    /// faces, for caps wider than a hemisphere about the apex (where the fan is
+    /// no longer star-shaped and would fold), or without an interior point.
+    fn tessellate_sphere_cap_conforming(
+        &self,
+        face: FaceKey,
+        center: Vec3,
+        radius: f64,
+        sense: bool,
+        tol: Option<f64>,
+    ) -> Option<Vec<[Vec3; 3]>> {
+        use core::f64::consts::TAU;
+        let loops = self.faces.get(face).map(|f| f.loops.clone())?;
+        if loops.len() != 1 {
+            return None; // window/hole faces keep the fallback
+        }
+        let rim = self.loop_polygon_conforming(loops[0], tol);
+        if rim.len() < 3 {
+            return None;
+        }
+        let on_sph = |p: Vec3| -> Vec3 {
+            match (p - center).try_normalize() {
+                Some(u) => center + u * radius,
+                None => p,
+            }
+        };
+        let apex = on_sph(self.face_interior_point(face)?);
+        let au = (apex - center).try_normalize()?;
+        // Star-shaped precondition: the whole rim must lie in the hemisphere
+        // about the apex, otherwise the fan folds over itself.
+        for p in &rim {
+            let u = (*p - center).try_normalize()?;
+            if u.dot(au) <= 1e-9 {
+                return None;
+            }
+        }
+        // Boundary edge set: consecutive rim pairs, keyed on quantised 3D.
+        let key = |q: Vec3| -> (i64, i64, i64) {
+            (
+                (q.x * 1e9).round() as i64,
+                (q.y * 1e9).round() as i64,
+                (q.z * 1e9).round() as i64,
+            )
+        };
+        let mut bedge: std::collections::HashSet<((i64, i64, i64), (i64, i64, i64))> =
+            Default::default();
+        for i in 0..rim.len() {
+            let (a, b) = (key(rim[i]), key(rim[(i + 1) % rim.len()]));
+            bedge.insert((a, b));
+            bedge.insert((b, a));
+        }
+        // Seed fan: one triangle per rim segment, apex last so edge (0,1) is
+        // the boundary side.
+        let mut tris: Vec<[Vec3; 3]> = (0..rim.len())
+            .map(|i| [rim[i], rim[(i + 1) % rim.len()], apex])
+            .collect();
+        let is_b = |a: Vec3, b: Vec3| bedge.contains(&(key(a), key(b)));
+        let target = radius * (TAU / 48.0);
+        const TRI_BUDGET: usize = 8192;
+        for _ in 0..5 {
+            let coarse = tris.iter().any(|t| {
+                let d = |i: usize, j: usize| {
+                    if is_b(t[i], t[j]) {
+                        0.0
+                    } else {
+                        (t[i] - t[j]).norm()
+                    }
+                };
+                d(0, 1).max(d(1, 2)).max(d(2, 0)) > target
+            });
+            if !coarse || tris.len() * 3 > TRI_BUDGET {
+                break;
+            }
+            let mut next = Vec::with_capacity(tris.len() * 3);
+            for t in &tris {
+                let mid = |i: usize, j: usize| on_sph((t[i] + t[j]) * 0.5);
+                match (is_b(t[0], t[1]), is_b(t[1], t[2]), is_b(t[2], t[0])) {
+                    (false, false, false) => {
+                        let (m01, m12, m20) = (mid(0, 1), mid(1, 2), mid(2, 0));
+                        next.push([t[0], m01, m20]);
+                        next.push([m01, t[1], m12]);
+                        next.push([m20, m12, t[2]]);
+                        next.push([m01, m12, m20]);
+                    }
+                    (true, false, false) => {
+                        let (m12, m20) = (mid(1, 2), mid(2, 0));
+                        next.push([t[0], t[1], m12]);
+                        next.push([t[0], m12, m20]);
+                        next.push([m20, m12, t[2]]);
+                    }
+                    (false, true, false) => {
+                        let (m01, m20) = (mid(0, 1), mid(2, 0));
+                        next.push([t[1], t[2], m20]);
+                        next.push([t[1], m20, m01]);
+                        next.push([m01, m20, t[0]]);
+                    }
+                    (false, false, true) => {
+                        let (m01, m12) = (mid(0, 1), mid(1, 2));
+                        next.push([t[2], t[0], m01]);
+                        next.push([t[2], m01, m12]);
+                        next.push([m12, m01, t[1]]);
+                    }
+                    (false, true, true) => {
+                        let m01 = mid(0, 1);
+                        next.push([t[0], m01, t[2]]);
+                        next.push([m01, t[1], t[2]]);
+                    }
+                    (true, false, true) => {
+                        let m12 = mid(1, 2);
+                        next.push([t[1], m12, t[0]]);
+                        next.push([m12, t[2], t[0]]);
+                    }
+                    (true, true, false) => {
+                        let m20 = mid(2, 0);
+                        next.push([t[2], m20, t[1]]);
+                        next.push([m20, t[0], t[1]]);
+                    }
+                    (true, true, true) => next.push(*t),
+                }
+            }
+            tris = next;
+        }
+        // Orient by the outward radial at each centroid (sense-folded).
+        let sgn = if sense { 1.0 } else { -1.0 };
+        let mut out = Vec::with_capacity(tris.len());
+        for t in tris {
+            let (a, b, c) = (t[0], t[1], t[2]);
+            let ctr = (a + b + c) * (1.0 / 3.0);
+            let radial = (ctr - center) * sgn;
             if (b - a).cross(c - a).dot(radial) >= 0.0 {
                 out.push([a, b, c]);
             } else {
