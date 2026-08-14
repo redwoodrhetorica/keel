@@ -2070,6 +2070,14 @@ impl Body {
             let span = poly.iter().map(|q| q.0.x).fold(f64::NEG_INFINITY, f64::max)
                 - poly.iter().map(|q| q.0.x).fold(f64::INFINITY, f64::min);
             if span >= (TAU - 1e-6) * r {
+                if std::env::var("KEEL_CRACK_DEBUG").is_ok() {
+                    eprintln!(
+                        "UNROLL-BAIL span-wrap face={face:?} span/TAUr={:.4} nloops={} npts={}",
+                        span / (TAU * r),
+                        loops.len(),
+                        poly.len()
+                    );
+                }
                 return None; // wrapped after all: not this path's shape
             }
             polys.push(poly);
@@ -2091,7 +2099,7 @@ impl Body {
         // edge set (consecutive polygon pairs) for the subdivision rule.
         let key = |q: Vec3| -> (i64, i64) { ((q.x * 1e9).round() as i64, (q.y * 1e9).round() as i64) };
         let mut back: std::collections::HashMap<(i64, i64), Vec3> = Default::default();
-        let mut bedge: std::collections::HashSet<((i64, i64), (i64, i64))> = Default::default();
+        let mut bedge: std::collections::HashSet<((i64, i64), (i64, i64))> = Default::default(); // built once, read-only during refinement
         for poly in &polys {
             let n = poly.len();
             for i in 0..n {
@@ -2127,40 +2135,91 @@ impl Body {
                 ]
             })
             .collect();
+        // GREEN refinement: interior edges split, BOUNDARY edges never do.
+        // A boundary-edge midpoint held on the 3D chord is exactly collinear
+        // with the single edge the neighbouring face emits from the same
+        // shared polyline, so splitting it adds no geometry and leaves a
+        // T-junction the neighbour does not have -- 2^k odd-use edges per rim
+        // segment, which is the measured open_ratio/crack signature (the
+        // 560-vs-70 = 2^3 ratio on the R3 specimens, dossier 85 part 13).
+        // Every interior edge is split in every case below and every boundary
+        // edge in none, so the refinement stays conforming inside the face too.
         let target = r * (TAU / 48.0);
+        let is_b = |a: Vec3, b: Vec3| bedge.contains(&(key(a), key(b)));
         for _ in 0..5 {
+            // Coarseness is measured on SPLITTABLE edges only: a boundary edge
+            // already sits at the shared sampler's resolution, so its length
+            // can never justify another round.
             let coarse = tris.iter().any(|t| {
-                let du = |a: Vec3, b: Vec3| (a.x - b.x).abs();
-                du(t[0].0, t[1].0).max(du(t[1].0, t[2].0)).max(du(t[2].0, t[0].0)) > target
+                let du = |i: usize, j: usize| {
+                    if is_b(t[i].0, t[j].0) {
+                        0.0
+                    } else {
+                        (t[i].0.x - t[j].0.x).abs()
+                    }
+                };
+                du(0, 1).max(du(1, 2)).max(du(2, 0)) > target
             });
             if !coarse {
                 break;
             }
             let mut next = Vec::with_capacity(tris.len() * 4);
             for t in &tris {
-                let mut mid = |i: usize, j: usize| -> (Vec3, Vec3) {
+                let mid = |i: usize, j: usize| -> (Vec3, Vec3) {
                     let uvm = (t[i].0 + t[j].0) * 0.5;
-                    let (ka, kb) = (key(t[i].0), key(t[j].0));
-                    let p = if bedge.contains(&(ka, kb)) {
-                        // stay on the neighbor's chord; the halves remain boundary
-                        let km = key(uvm);
-                        bedge.insert((ka, km));
-                        bedge.insert((km, ka));
-                        bedge.insert((kb, km));
-                        bedge.insert((km, kb));
-                        (t[i].1 + t[j].1) * 0.5
-                    } else {
-                        on_surf(uvm)
-                    };
-                    (uvm, p)
+                    (uvm, on_surf(uvm))
                 };
-                let m01 = mid(0, 1);
-                let m12 = mid(1, 2);
-                let m20 = mid(2, 0);
-                next.push([t[0], m01, m20]);
-                next.push([m01, t[1], m12]);
-                next.push([m20, m12, t[2]]);
-                next.push([m01, m12, m20]);
+                match (
+                    is_b(t[0].0, t[1].0),
+                    is_b(t[1].0, t[2].0),
+                    is_b(t[2].0, t[0].0),
+                ) {
+                    (false, false, false) => {
+                        let (m01, m12, m20) = (mid(0, 1), mid(1, 2), mid(2, 0));
+                        next.push([t[0], m01, m20]);
+                        next.push([m01, t[1], m12]);
+                        next.push([m20, m12, t[2]]);
+                        next.push([m01, m12, m20]);
+                    }
+                    // One boundary edge: split the two edges meeting at the
+                    // opposite vertex, fan the result into three triangles.
+                    (true, false, false) => {
+                        let (m12, m20) = (mid(1, 2), mid(2, 0));
+                        next.push([t[0], t[1], m12]);
+                        next.push([t[0], m12, m20]);
+                        next.push([m20, m12, t[2]]);
+                    }
+                    (false, true, false) => {
+                        let (m01, m20) = (mid(0, 1), mid(2, 0));
+                        next.push([t[1], t[2], m20]);
+                        next.push([t[1], m20, m01]);
+                        next.push([m01, m20, t[0]]);
+                    }
+                    (false, false, true) => {
+                        let (m01, m12) = (mid(0, 1), mid(1, 2));
+                        next.push([t[2], t[0], m01]);
+                        next.push([t[2], m01, m12]);
+                        next.push([m12, m01, t[1]]);
+                    }
+                    // Two boundary edges: bisect the lone interior edge.
+                    (false, true, true) => {
+                        let m01 = mid(0, 1);
+                        next.push([t[0], m01, t[2]]);
+                        next.push([m01, t[1], t[2]]);
+                    }
+                    (true, false, true) => {
+                        let m12 = mid(1, 2);
+                        next.push([t[1], m12, t[0]]);
+                        next.push([m12, t[2], t[0]]);
+                    }
+                    (true, true, false) => {
+                        let m20 = mid(2, 0);
+                        next.push([t[2], m20, t[1]]);
+                        next.push([m20, t[0], t[1]]);
+                    }
+                    // All three on the boundary: nothing splittable, a leaf.
+                    (true, true, true) => next.push(*t),
+                }
             }
             tris = next;
         }
